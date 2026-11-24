@@ -88,7 +88,7 @@ impl App {
     /// board entirely. So is the palette's while a search is typed, whose
     /// boards came from the old list; with nothing typed it lists only the
     /// recent ones, which no scan changes.
-    pub(super) fn vault_scanned(&mut self, entries: Vec<vault::CanvasEntry>, truncated: bool) {
+    pub(super) fn vault_scanned(&mut self, entries: Vec<vault::CanvasEntry>, truncated: bool) -> Task<Message> {
         if truncated {
             eprintln!(
                 "vault: stopped after {} boards — the list is partial (is {} really the vault?)",
@@ -98,14 +98,16 @@ impl App {
         }
         self.vault_canvases = entries;
         self.vault_scanning = false;
+        let mut tops = Vec::new();
         if let Some(state) = &mut self.vault_browser {
-            state.reset();
+            tops.push(state.reset(Panel::Vault.list_id()));
         }
         if let Some(state) = &mut self.command_palette
             && !state.query.trim().is_empty()
         {
-            state.reset();
+            tops.push(state.reset(Panel::Command.list_id()));
         }
+        Task::batch(tops)
     }
 
     /// The canvases matching what's been typed, best first.

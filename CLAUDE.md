@@ -361,7 +361,7 @@ header takes a row's slot for the same reason: it counts in the arithmetic
 (`picker::slot`) but never in the selection, so the highlight, Enter and the
 drawing all index the same list of rows. It wears the find bar's surface
 (`chrome::accent_panel`, shared rather than copied), bolds the letters a query
-matched (`fuzzy::matched`, the same walk `score` makes), and names its keys in
+matched (`fuzzy::matched`, the placing `score` scored), and names its keys in
 a foot. The scrollbar runs in the list's right inset, where iced's floating bar
 is over nothing — inside the rows it crossed the highlight's ring.
 
@@ -412,6 +412,13 @@ path — at `ALIAS_PENALTY`, so a row found by something invisible never outrank
 one found by what's printed on it. `rank` is the enumerate-score-sort around it,
 and is a **stable** sort, which is what lets each caller's own order stand in as
 the tiebreak: registry order in the palette, modified time in the vault.
+
+**A query's letters go where they score best, not where each first appears**
+(`fuzzy::align`, fzf's scoring: runs, word starts, a cost for each letter
+skipped). Walked greedily, `gemini` took the `g` and `e` of `google/`, bolded
+g·e·mini, and ranked `google/gemini-2.5-pro` under `openai/gpt-5-image-mini`,
+whose `mini` starts a word. A capital after a small letter starts a word too,
+so `tb` finds `ThinkBoard`.
 
 ## Themes
 

@@ -1435,11 +1435,14 @@ impl App {
             // --- The type-to-narrow panels, which differ in what fills them and
             // not in how they are driven ---
             Message::PanelInput(panel, query) => {
-                if let Some(state) = self.panel_state(panel) {
-                    state.query = query;
-                    state.reset();
-                }
-                return self.panel_preview(panel);
+                let top = match self.panel_state(panel) {
+                    Some(state) => {
+                        state.query = query;
+                        state.reset(panel.list_id())
+                    }
+                    None => Task::none(),
+                };
+                return Task::batch([top, self.panel_preview(panel)]);
             }
             Message::PanelNav(panel, nav) => {
                 // Resolved before the state is borrowed to move within it: the
@@ -1494,7 +1497,7 @@ impl App {
 
             Message::SwitchCanvas => return self.switch_canvas(),
             Message::OpenVaultBrowser => return self.open_vault_browser(),
-            Message::VaultScanned(entries, truncated) => self.vault_scanned(entries, truncated),
+            Message::VaultScanned(entries, truncated) => return self.vault_scanned(entries, truncated),
             Message::OpenListedBoard(path) => return self.open_listed_board(path),
             Message::OpenSelectedCanvas => return self.open_selected_canvas(),
             Message::StepBoards(delta) => self.step_boards(delta),

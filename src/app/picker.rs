@@ -162,10 +162,17 @@ pub(crate) struct State {
 
 impl State {
     /// Resets to the top, for a fresh query (the old highlight means nothing
-    /// once the list under it has changed).
-    pub fn reset(&mut self) {
+    /// once the list under it has changed) — and scrolls `list` there, which
+    /// is the half that was missing. The scroll is the widget's, kept across
+    /// a rebuild, so setting `offset` alone only said the list was at the
+    /// top: the model and theme pickers open scrolled to what's in use, and a
+    /// search that shrank the list under that was clamped to its end, the
+    /// highlight out of sight above it. (`Task` is `#[must_use]`, so a caller
+    /// that drops the scroll is told.)
+    pub fn reset(&mut self, list: &Id) -> Task<Message> {
         self.selected = 0;
         self.offset = 0.0;
+        scroll_to(list, 0.0)
     }
 }
 
@@ -241,6 +248,10 @@ fn scroll_into_view(state: &mut State, headers: &[usize], list: &Id) -> Task<Mes
     .max(0.0);
 
     state.offset = offset;
+    scroll_to(list, offset)
+}
+
+fn scroll_to(list: &Id, offset: f32) -> Task<Message> {
     iced::advanced::widget::operate(
         iced::advanced::widget::operation::scrollable::scroll_to(
             list.clone(),

@@ -1,66 +1,178 @@
 //! The subsequence matcher behind every "type a few letters" list in the app —
-//! the command palette and the vault browser. Kept here rather than beside
-//! either one so both rank by identical rules.
+//! the command palette, the vault browser and the pickers. Kept here rather
+//! than beside any one of them so all rank by identical rules.
 
-/// Case-insensitive subsequence match with a score (higher = better): contiguous
-/// runs and word-start hits are rewarded. `None` if not every query char appears
-/// in order. An empty query matches everything with score 0.
+use std::ops::Range;
+
+/// What a matched letter is worth before anything around it counts.
+const MATCH: i32 = 16;
+/// A letter that starts a word: the text's first, or one after a space or
+/// punctuation. A separator typed is one meant, so it scores the same.
+const BOUNDARY: i32 = 8;
+/// A word starting inside another: a capital after a small letter, as in
+/// `ThinkBoard`, or a digit after a letter, as in `gpt5`.
+const CAMEL: i32 = 7;
+/// The least a letter continuing a run adds — a run that started on a word
+/// keeps that word's bonus for every letter of it.
+const CONSECUTIVE: i32 = 4;
+/// Letters skipped between two matched ones: the first, then each after it.
+const GAP_START: i32 = 3;
+const GAP_EXTENSION: i32 = 1;
+/// The first letter typed counts its bonus twice: where a match starts says
+/// most about whether it's the thing meant.
+const FIRST: i32 = 2;
+
+/// Case-insensitive subsequence match with a score (higher = better): runs,
+/// word starts and the letters between them all count. `None` if not every
+/// query char appears in order. An empty query matches everything with score 0.
 pub fn score(query: &str, text: &str) -> Option<i32> {
-    if query.is_empty() {
-        return Some(0);
-    }
-    let q: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
-    let t: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
-    let mut qi = 0;
-    let mut score = 0;
-    let mut prev: Option<usize> = None;
-    for (i, &tc) in t.iter().enumerate() {
-        if qi < q.len() && tc == q[qi] {
-            score += 1;
-            if prev == Some(i.wrapping_sub(1)) {
-                score += 5; // contiguous run
-            }
-            if i == 0 || !t[i - 1].is_alphanumeric() {
-                score += 8; // start of a word
-            }
-            prev = Some(i);
-            qi += 1;
-        }
-    }
-    (qi == q.len()).then_some(score)
+    align(query, text).map(|(score, _)| score)
 }
 
 /// Where `query` matched in `text`: byte ranges of `text`, merged into runs —
-/// the letters a row shows in bold. The same greedy walk as [`score`], so what
-/// is bolded is what was scored. Empty when it doesn't match, and for an empty
+/// the letters a row shows in bold. The alignment [`score`] scored, so what is
+/// bolded is what was scored. Empty when it doesn't match, and for an empty
 /// query, which matches without matching any letter.
-pub fn matched(query: &str, text: &str) -> Vec<std::ops::Range<usize>> {
-    let q: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
-    let mut qi = 0;
-    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
-    for (at, ch) in text.char_indices() {
-        let end = at + ch.len_utf8();
-        // `score` walks the text lowercased, where one char can become two;
-        // either matching marks the char it came from.
-        for lower in ch.to_lowercase() {
-            if qi < q.len() && lower == q[qi] {
-                qi += 1;
-                match runs.last_mut() {
-                    Some(run) if run.end >= at => run.end = end,
-                    _ => runs.push(at..end),
-                }
-            }
+pub fn matched(query: &str, text: &str) -> Vec<Range<usize>> {
+    let Some((_, at)) = align(query, text) else {
+        return Vec::new();
+    };
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    for range in at {
+        match runs.last_mut() {
+            Some(run) if run.end >= range.start => run.end = range.end,
+            _ => runs.push(range),
         }
     }
-    if qi == q.len() { runs } else { Vec::new() }
+    runs
+}
+
+/// One letter of the text, lowercased, with what matching it is worth and
+/// where in the text it came from. Lowercasing can turn one char into two;
+/// both point at the char they came from, and only the first takes its bonus.
+struct Letter {
+    lower: char,
+    bonus: i32,
+    at: Range<usize>,
+}
+
+fn letters(text: &str) -> Vec<Letter> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut prev: Option<char> = None;
+    for (at, ch) in text.char_indices() {
+        let bonus = match prev {
+            _ if !ch.is_alphanumeric() => BOUNDARY,
+            None => BOUNDARY,
+            Some(prev) if !prev.is_alphanumeric() => BOUNDARY,
+            Some(prev) if prev.is_lowercase() && ch.is_uppercase() => CAMEL,
+            Some(prev) if !prev.is_numeric() && ch.is_numeric() => CAMEL,
+            _ => 0,
+        };
+        let range = at..at + ch.len_utf8();
+        for (i, lower) in ch.to_lowercase().enumerate() {
+            out.push(Letter { lower, bonus: if i == 0 { bonus } else { 0 }, at: range.clone() });
+        }
+        prev = Some(ch);
+    }
+    out
+}
+
+/// The best placing of the query's letters in the text, and its score.
+///
+/// Not the first place each letter appears: walked that way, `gemini` took
+/// the `g` and `e` of `google/` and matched `google/gemini-2.5-pro` as
+/// g·e·mini, under `openai/gpt-5-image-mini` — whose `mini` starts a word.
+/// Every placing is weighed instead (fzf's scoring, as a table over query
+/// letter × text letter), so the run that spells the word is the one found.
+fn align(query: &str, text: &str) -> Option<(i32, Vec<Range<usize>>)> {
+    let q: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    if q.is_empty() {
+        return Some((0, Vec::new()));
+    }
+    let t = letters(text);
+    // Most rows don't match at all; a walk over the text turns those away
+    // before the table is built.
+    let mut found = 0;
+    for letter in &t {
+        if found < q.len() && letter.lower == q[found] {
+            found += 1;
+        }
+    }
+    if found < q.len() {
+        return None;
+    }
+
+    // `cells[i * m + j]`: the best score with query letter `i` on text letter
+    // `j`, the bonus of the run it's in, and where letter `i - 1` went.
+    #[derive(Clone, Copy)]
+    struct Cell {
+        score: i32,
+        run: i32,
+        from: usize,
+    }
+    let (n, m) = (q.len(), t.len());
+    let mut cells: Vec<Option<Cell>> = vec![None; n * m];
+    for i in 0..n {
+        // The best earlier placing of letter `i - 1` that leaves a gap before
+        // `j`, already charged for that gap — kept as `j` moves, so a row
+        // costs one pass rather than one per letter.
+        let mut gap: Option<(i32, usize)> = None;
+        for j in 0..m {
+            if i > 0 && j >= 2 {
+                gap = gap.map(|(score, k)| (score - GAP_EXTENSION, k));
+                if let Some(before) = cells[(i - 1) * m + j - 2] {
+                    let opened = before.score - GAP_START;
+                    if gap.is_none_or(|(score, _)| opened > score) {
+                        gap = Some((opened, j - 2));
+                    }
+                }
+            }
+            if t[j].lower != q[i] {
+                continue;
+            }
+            let bonus = t[j].bonus;
+            cells[i * m + j] = if i == 0 {
+                Some(Cell { score: MATCH + bonus * FIRST, run: bonus, from: j })
+            } else {
+                let run = j.checked_sub(1).and_then(|k| cells[(i - 1) * m + k]).map(|before| {
+                    // A word starting partway through a run lends the rest of
+                    // it its bonus, as the run's own start would have.
+                    let run = if bonus >= BOUNDARY && bonus > before.run { bonus } else { before.run };
+                    Cell { score: before.score + MATCH + bonus.max(run).max(CONSECUTIVE), run, from: j - 1 }
+                });
+                let skip = gap.map(|(score, k)| Cell { score: score + MATCH + bonus, run: bonus, from: k });
+                // A tie goes to the run: the same score, drawn as one stretch.
+                match (run, skip) {
+                    (Some(run), Some(skip)) => Some(if skip.score > run.score { skip } else { run }),
+                    (run, skip) => run.or(skip),
+                }
+            };
+        }
+    }
+
+    // The best last letter, the leftmost of equals, then back along `from`.
+    let last = (n - 1) * m;
+    let (mut j, best) = (0..m)
+        .filter_map(|j| Some((j, cells[last + j]?.score)))
+        .fold(None, |best: Option<(usize, i32)>, (j, score)| match best {
+            Some((_, top)) if top >= score => best,
+            _ => Some((j, score)),
+        })?;
+    let mut at = vec![0..0; n];
+    for i in (0..n).rev() {
+        at[i] = t[j].at.clone();
+        j = cells[i * m + j]?.from;
+    }
+    Some((best, at))
 }
 
 /// How far a hidden search term ranks below a visible one.
 ///
 /// Small on purpose: a keyword match is a real match, just a weaker signal than
 /// the name you can see. Large enough that a title match always wins, small
-/// enough that a keyword match still beats a poor title match.
-pub const ALIAS_PENALTY: i32 = 4;
+/// enough that a keyword match still beats a poor title match: half a letter,
+/// where a gap of a few letters costs more.
+pub const ALIAS_PENALTY: i32 = MATCH / 2;
 
 /// Scores `query` against what a row *says*, falling back to terms it carries
 /// but doesn't show, at [`ALIAS_PENALTY`].
@@ -120,6 +232,26 @@ mod tests {
         for (query, text) in [("nb", "New board"), ("zz", "Fuzzy"), ("qx", "Quick")] {
             assert_eq!(score(query, text).is_some(), !matched(query, text).is_empty(), "{query} in {text}");
         }
+    }
+
+    #[test]
+    fn the_word_typed_beats_its_letters_scattered() {
+        // Walked greedily, the `g` and `e` of "google" were taken and the
+        // model whose `mini` starts a word ranked first.
+        let models = ["openai/gpt-5-image-mini", "google/gemini-2.5-pro"];
+        assert_eq!(rank(&models, |id| score("gemini", id)), [1, 0]);
+        assert_eq!(matched("gemini", "google/gemini-2.5-pro").first(), Some(&(7..13)), "bolded as one word");
+        assert_eq!(matched("gemini", "google/gemini-2.5-pro").len(), 1);
+        // A run beats the same letters spread out, wherever it sits.
+        assert!(score("card", "Add card").unwrap() > score("card", "Clear all redo").unwrap());
+    }
+
+    #[test]
+    fn a_capital_or_a_digit_starts_a_word() {
+        assert_eq!(matched("tb", "ThinkBoard"), [0..1, 5..6]);
+        assert!(score("tb", "ThinkBoard").unwrap() > score("tb", "Throwback").unwrap());
+        // A digit after a letter, not one after another digit.
+        assert!(score("5", "gpt5").unwrap() > score("5", "v15").unwrap());
     }
 
     #[test]

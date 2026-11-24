@@ -284,14 +284,19 @@ impl App {
                     .or_else(|| self.model_picker.as_ref().map(|picker| picker.before.clone()));
                 self.ai.models = Some((url.clone(), models));
                 self.ai.models_failed = None;
+                let mut top = Task::none();
                 if let Some(picker) = self.model_picker.as_mut().filter(|p| p.url == url) {
                     picker.loading = false;
                     picker.error = None;
-                    picker.state.reset();
+                    top = picker.state.reset(Panel::Model.list_id());
                 }
+                // Chained, not batched: scrolling to the model measures from
+                // the top, and only scrolls at all when the model isn't
+                // already in sight from there.
                 if let Some(id) = keep.filter(|_| open) {
-                    return self.highlight_model(&id);
+                    return top.chain(self.highlight_model(&id));
                 }
+                return top;
             }
             Err(error) => {
                 if let Some(picker) = self.model_picker.as_mut().filter(|p| p.url == url) {

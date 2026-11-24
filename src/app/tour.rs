@@ -2397,6 +2397,17 @@ static WITH_FREE: Script = Script {
     text_only: false,
 };
 
+/// A list a few panels long, as a real provider's is — OpenRouter's runs
+/// to hundreds — with a run of Geminis in the middle of it.
+static LONG_LIST: LazyLock<Script> = LazyLock::new(|| {
+    let families = [("anthropic/claude", 12), ("google/gemini", 24), ("openai/gpt", 12), ("qwen/qwen", 12)];
+    let models: Vec<(&'static str, Option<&'static str>, Option<u64>)> = families
+        .iter()
+        .flat_map(|&(family, count)| (1..=count).map(move |n| (&*format!("{family}-{n}").leak(), None, None)))
+        .collect();
+    Script { models: models.leak(), answers: &[], reject_key: false, text_only: false }
+});
+
 /// A provider whose models read text only.
 static TEXT_ONLY: Script = Script {
     models: MODELS,
@@ -2695,6 +2706,22 @@ fn ai_answers() {
 /// config names, kept by someone who never chose), nothing listening at the
 /// URL (a local runtime not started yet), no key where one is wanted, and a
 /// key the provider refuses.
+/// The picker opens scrolled to the model in use, here the last of sixty;
+/// searched, the list goes back to the top with the highlight. The scroll
+/// is the widget's, and it used to stay where it was, clamped to the end of
+/// the shorter list, the highlight out of sight above it.
+fn long_model_list() {
+    let provider = Provider::start(&LONG_LIST);
+    let mut tour = Tour::new("long_model_list", first_launch(trip_board));
+    tour.app.config.ai_url = provider.url.clone();
+    tour.app.config.ai_model = "qwen/qwen-12".to_owned();
+    tour.palette("change ai model");
+    tour.settle_until(|app| app.model_picker.as_ref().is_some_and(|p| !p.loading));
+    tour.shot("on-current");
+    tour.type_text("gemini");
+    tour.shot("searched");
+}
+
 fn ai_errors() {
     let provider = Provider::start(&TRIP);
     let mut tour = Tour::new("ai_errors", first_launch(trip_board));
@@ -4402,6 +4429,7 @@ const SCENES: &[(&str, fn())] = &[
     ("ai_setup", ai_setup),
     ("ai_answers", ai_answers),
     ("ai_errors", ai_errors),
+    ("long_model_list", long_model_list),
     ("outside_changes", outside_changes),
     ("undo_and_clipboard", undo_and_clipboard),
     ("long_cards", long_cards),
