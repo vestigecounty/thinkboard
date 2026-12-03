@@ -649,6 +649,14 @@ pub fn measure_source(
         .map(Family::Name)
         .unwrap_or(Family::Name(crate::platform::UI_FONT_NAME));
     let mono_family = theme.font_mono.map(Family::Name).unwrap_or(Family::Monospace);
+    // The features the editor shapes with, or this measures a narrower line
+    // than it draws: the editor box hugs the measured width with a few pixels
+    // of slack, so Primary's Inter — about 2% wider with its alternates on —
+    // wrapped a line's last word inside the box while the card, measured at
+    // one line, didn't grow for the second. iced has one set for every run
+    // (`text::set_font_features`), so code is measured with the prose set
+    // too: what the editor does, not what the read view does.
+    let features = theme.font_features;
 
     with_raster(|raster| {
         let font_system = &mut raster.font_system;
@@ -656,7 +664,7 @@ pub fn measure_source(
         buffer.set_size(font_system, Some(wrap_width * scale), None);
         buffer.set_wrap(font_system, Wrap::WordOrGlyph);
 
-        let base = Attrs::new().family(text_family);
+        let base = with_features(Attrs::new().family(text_family), features);
         buffer.lines.clear();
         let mut spans = Vec::new();
         for line in text.split('\n') {
@@ -665,13 +673,9 @@ pub fn measure_source(
             md_edit::emphasis_spans(line, &mut spans);
             for (range, emphasis) in &spans {
                 let attrs = match emphasis {
-                    md_edit::Emphasis::Bold => {
-                        Attrs::new().family(text_family).weight(Weight::BOLD)
-                    }
-                    md_edit::Emphasis::Italic => {
-                        Attrs::new().family(text_family).style(Style::Italic)
-                    }
-                    md_edit::Emphasis::Mono => Attrs::new().family(mono_family),
+                    md_edit::Emphasis::Bold => base.clone().weight(Weight::BOLD),
+                    md_edit::Emphasis::Italic => base.clone().style(Style::Italic),
+                    md_edit::Emphasis::Mono => base.clone().family(mono_family),
                 };
                 attrs_list.add_span(range.clone(), &attrs);
             }
