@@ -12,6 +12,44 @@ use crate::{CacheKey, CacheKeyFlags, Color, FontSystem, HashMap};
 pub use swash::scale::image::{Content as SwashContent, Image as SwashImage};
 pub use swash::zeno::{Angle, Command, Placement, Transform};
 
+/// ThinkBoard patch: a scaler for `cache_key`'s glyph at its own weight, and
+/// at the default of every other axis the font has.
+///
+/// swash's `ScaleContext` hands each scaler the variation coordinates the
+/// last one left (`ScalerBuilder::new` doesn't clear them), and `variations`
+/// sets only the axes it's given — `wght`, here. So a coordinate set for one
+/// font stayed in its slot for the next, as whatever axis that font keeps
+/// there. macOS's SF Pro italic keeps `wght` third and the upright keeps
+/// `GRAD` third: every upright glyph rasterized after a bold italic one came
+/// out a grade heavier at the same advance — stray bold letters across a
+/// page, the ones that happened to be drawn for the first time. Cleared, a
+/// glyph is drawn at the instance it was shaped at (`Font::new` sets only
+/// `wght`). The outline path set no weight at all, and drew bold as whatever
+/// the last glyph left; it's built here too.
+fn scaler<'a>(
+    context: &'a mut ScaleContext,
+    font: &'a crate::Font,
+    cache_key: CacheKey,
+) -> swash::scale::Scaler<'a> {
+    let variable_width = font
+        .as_swash()
+        .variations()
+        .find_by_tag(swash::Tag::from_be_bytes(*b"wght"));
+    let mut scaler = context
+        .builder(font.as_swash())
+        .size(f32::from_bits(cache_key.font_size_bits))
+        .hint(!cache_key.flags.contains(CacheKeyFlags::DISABLE_HINTING))
+        .normalized_coords(core::iter::empty::<swash::NormalizedCoord>());
+    if let Some(variation) = variable_width {
+        scaler = scaler.variations(core::iter::once(swash::Setting {
+            tag: swash::Tag::from_be_bytes(*b"wght"),
+            value: f32::from(cache_key.font_weight.0)
+                .clamp(variation.min_value(), variation.max_value()),
+        }));
+    }
+    scaler.build()
+}
+
 fn swash_image(
     font_system: &mut FontSystem,
     context: &mut ScaleContext,
@@ -22,24 +60,8 @@ fn swash_image(
         return None;
     };
 
-    let variable_width = font
-        .as_swash()
-        .variations()
-        .find_by_tag(swash::Tag::from_be_bytes(*b"wght"));
-
     // Build the scaler
-    let mut scaler = context
-        .builder(font.as_swash())
-        .size(f32::from_bits(cache_key.font_size_bits))
-        .hint(!cache_key.flags.contains(CacheKeyFlags::DISABLE_HINTING));
-    if let Some(variation) = variable_width {
-        scaler = scaler.variations(std::iter::once(swash::Setting {
-            tag: swash::Tag::from_be_bytes(*b"wght"),
-            value: f32::from(cache_key.font_weight.0)
-                .clamp(variation.min_value(), variation.max_value()),
-        }));
-    }
-    let mut scaler = scaler.build();
+    let mut scaler = scaler(context, &font, cache_key);
 
     // Compute the fractional offset-- you'll likely want to quantize this
     // in a real renderer
@@ -90,11 +112,7 @@ fn swash_outline_commands(
     };
 
     // Build the scaler
-    let mut scaler = context
-        .builder(font.as_swash())
-        .size(f32::from_bits(cache_key.font_size_bits))
-        .hint(!cache_key.flags.contains(CacheKeyFlags::DISABLE_HINTING))
-        .build();
+    let mut scaler = scaler(context, &font, cache_key);
 
     // Scale the outline
     let mut outline = scaler

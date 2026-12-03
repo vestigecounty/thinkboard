@@ -72,7 +72,14 @@ real one — use it for any run that might write settings.
     right to left was laid out from its box's right edge, which for iced's
     canvas text, unbounded, is at infinity: Hebrew or Arabic drawn live
     overflowed a debug build and drew nothing in a release one. An unbounded
-    width is aligned against the widest line instead. Its tests and
+    width is aligned against the widest line instead. And it rasterizes
+    through swash, whose scale context hands each glyph's scaler the
+    variation coordinates the last one left, setting only `wght` over them:
+    SF Pro's italic keeps `wght` where the upright keeps `GRAD`, so after
+    the settings form's bold-italic ⓘ, upright letters came out a grade
+    heavier at the same advance — stray bold ones across the page. The
+    patch clears them per glyph (`swash::scaler`), and gives the outline
+    path the weight it never set. Its tests and
     benches aren't vendored, so their targets are cut from its manifest.
 
   They're checked in, so a clone needs no extra setup. Re-vendoring means

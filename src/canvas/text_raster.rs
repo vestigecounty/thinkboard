@@ -1676,6 +1676,37 @@ mod measure_tests {
     use super::*;
 
     #[test]
+    fn a_glyph_is_drawn_the_same_whatever_was_drawn_before_it() {
+        // swash hands each scaler the variation coordinates the last one left,
+        // which the vendored cosmic-text clears. SF Pro's italic keeps `wght`
+        // where the upright keeps `GRAD`, so an upright letter drawn after a
+        // bold italic one came out a grade heavier: stray bold letters across
+        // the settings form, after its ⓘ. Elsewhere the UI faces aren't
+        // variable, and this holds trivially.
+        warm_up();
+        let family = Family::Name(crate::platform::UI_FONT_NAME);
+        let key = |font_system: &mut FontSystem, text: &str, attrs: &Attrs| {
+            let mut buffer = Buffer::new(font_system, Metrics::new(17.0, 22.0));
+            buffer.set_text(font_system, text, attrs, Shaping::Advanced, None);
+            buffer.shape_until_scroll(font_system, false);
+            let run = buffer.layout_runs().next().expect("a run");
+            run.glyphs[0].physical((0.0, 0.0), 1.0).cache_key
+        };
+        let (fresh, after) = with_raster(|raster| {
+            let font_system = &mut raster.font_system;
+            let upright = key(font_system, "b", &Attrs::new().family(family));
+            let bold_italic = key(font_system, "i", &Attrs::new().family(family).style(Style::Italic).weight(Weight::BOLD));
+            let mut cache = SwashCache::new();
+            let fresh = SwashCache::new().get_image_uncached(font_system, upright).map(|image| image.data);
+            let _ = cache.get_image_uncached(font_system, bold_italic);
+            let after = cache.get_image_uncached(font_system, upright).map(|image| image.data);
+            (fresh, after)
+        });
+        assert!(fresh.is_some(), "drawn");
+        assert!(fresh == after, "the same b, alone and after a bold italic i");
+    }
+
+    #[test]
     fn a_line_right_to_left_in_an_unbounded_width_stays_where_its_drawn() {
         // As iced lays out canvas text, unbounded: a line all right to left
         // was placed from an edge at infinity (the vendored cosmic-text's
