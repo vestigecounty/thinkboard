@@ -274,15 +274,30 @@ needed is kept, so a small zoom back out doesn't decode it again.
   twice — in its handle and on the GPU — which the budget counts. Both are
   turned by the file's EXIF, the smaller by us as iced's loader turns the full
   one, or a phone photo would turn as it reached full size.
+- **Every picture keeps a thumbnail** — its smallest halving, 128–255 px
+  across, about 190 KB for a phone photo — for as long as the board is open,
+  and every level falls back to it, never to nothing. Without it, a card that
+  left the screen let go of everything, and a zoom in and back out drew each
+  card it had passed empty until it was decoded again. A thumbnail is held in
+  its handle only, unpinned: under 2 MB, iced uploads one in the frame that
+  draws it, so it can't blink either. A card's first decode brings its
+  thumbnail along; cards not yet on screen get theirs in the background,
+  nearest first, two at a time.
 - **A card just off screen**, in `node_visible`'s margin, is decoded for a
   quarter of its size: zoomed in on one photo, its neighbours were held at
-  full size, unseen. Further off, a card has nothing, and is decoded again
-  if it comes back.
-- **`config.image_memory_mb` (file-only, 512) bounds all of it.** Past it,
-  the cards smallest on screen step down first, so the one being looked at
-  is the last to soften. With levels it seldom binds: what's on screen comes
-  to the screen's own pixels a few times over, bar one huge picture zoomed
-  past the window.
+  full size, unseen. Further off, it has only its thumbnail.
+- **`config.image_memory_mb` (file-only, 512) bounds all of it.** The
+  thumbnails are never let go; past the budget, the levels over them step
+  down, the cards smallest on screen first, so the one being looked at is the
+  last to soften. With levels it seldom binds: what's on screen comes to the
+  screen's own pixels a few times over, bar one huge picture zoomed past the
+  window.
+- **A board left mid-decode** has its results dropped as they land (they
+  carry its `board_epoch`), and the decodes still waiting their turn skip
+  their work (`images::Live`): flipping through boards with ⌘[ queued a
+  whole file's decode for every picture on every board passed. A board put
+  away forgets what it had on its way, or its cards, marked as fetching,
+  would never be asked for again when it came back.
 - **A level's handle is made from pixels, with an id of its own**, so what
   rebuilds the cards keeps the levels of those unchanged (`sync_images`)
   rather than making new handles that would be uploaded again: undo, a merge

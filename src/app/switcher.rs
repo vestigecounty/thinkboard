@@ -358,7 +358,8 @@ impl App {
         };
         let clusters = std::mem::take(&mut self.clusters);
         let board = self.canvas_path.clone();
-        let images = std::mem::take(&mut self.images);
+        let mut images = std::mem::take(&mut self.images);
+        images.forget_in_flight();
         let warm = Warm { mtime: self.disk.mtime, clusters, bitmaps, images };
         self.visits.keep_warm(board, warm);
     }

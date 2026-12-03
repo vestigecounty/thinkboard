@@ -391,9 +391,10 @@ pub(crate) enum Message {
     /// A cluster title's bitmap is on the GPU (or couldn't be put there), and
     /// takes over from its live text.
     ClusterTitleUploaded { epoch: u64, generation: u64, index: usize, allocation: Option<image::Allocation> },
-    /// An image card's picture, decoded for the size it's shown at (see
-    /// `images`), for the board of `epoch`.
-    ImageDecoded { epoch: u64, id: String, path: PathBuf, decoded: images::Decoded },
+    /// A picture decoded for the board of `epoch` (see `images`): for card
+    /// `id`'s level, and the picture's thumbnail — or the thumbnail alone, for
+    /// no card in particular.
+    ImageDecoded { epoch: u64, id: Option<String>, path: PathBuf, decoded: images::Decoded },
     /// That picture is on the GPU (or couldn't be put there), and the card
     /// draws it from now on.
     ImageInstalled {

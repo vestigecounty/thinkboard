@@ -7,19 +7,32 @@
 //! sharper, up to full size — as text bitmaps are — and draws the level it had
 //! until the new one is on the GPU.
 //!
-//! All of it within `config.image_memory_mb` (file-only). Past it, the cards
-//! smallest on screen step down first, so the one being looked at stays sharp.
+//! Every picture on the board also keeps a thumbnail — its smallest halving, a
+//! couple of hundred pixels across — for as long as the board is open. A card
+//! that leaves the screen lets go of its level and falls back to that, never to
+//! nothing: without it, a zoom in and back out drew every card it had passed
+//! empty until it was decoded again. A thumbnail is held only in its handle,
+//! about 190 KB for a phone photo, and on the GPU only while drawn — under
+//! 2 MB, iced uploads one in the frame that first draws it, so it can't blink
+//! empty either. Cards not yet on screen get theirs in the background, nearest
+//! first, a couple at a time.
+//!
+//! All of it within `config.image_memory_mb` (file-only). The thumbnails are
+//! never let go; past the budget, the levels over them step down, the cards
+//! smallest on screen first, so the one being looked at stays sharp.
 //!
 //! Full size is iced's own path handle: decoded on its worker, and held only
 //! on the GPU. A smaller level is decoded here, off the main thread, and handed
 //! over as pixels — held twice, in the handle and on the GPU, which the budget
 //! counts. A level is pinned (`image::allocate`) while it's installed: that's
 //! how its upload is known to have finished, and it keeps iced from dropping a
-//! card it hasn't drawn this frame. A card that leaves the screen lets go of
-//! its level, and is decoded again if it comes back.
+//! card it hasn't drawn this frame.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use iced::widget::image;
 use iced::{Point, Rectangle, Task};
@@ -42,36 +55,76 @@ const PIXEL_DENSITY: f32 = 2.0;
 /// at full size were 15 MB each, unseen.
 const OFF_SCREEN_SHARE: f32 = 0.25;
 
-/// Halvings stop before a level's longer side drops under this: a card
-/// smaller on screen than this is rare, and below it the level saves little.
-const MIN_SIDE: u32 = 64;
+/// A thumbnail is the most halvings whose longer side stays at least this:
+/// 128–255 px. Every picture keeps one, so it's the floor of every level too —
+/// a card smaller on screen than its thumbnail is drawn from it.
+const THUMB_SIDE: u32 = 128;
+
+/// Thumbnails decoded at once for cards not on screen. Each is a decode of
+/// the whole file, tens of megabytes for a moment, and on screen comes first.
+const BACKGROUND_THUMBS: usize = 2;
 
 const MB: usize = 1024 * 1024;
 
 /// The image cards' pictures, and what's under way to replace them.
 #[derive(Default)]
 pub(super) struct Images {
-    /// What each image card draws, by node id.
+    /// What each image card draws, by node id: its level, else its
+    /// picture's thumbnail, else a held picture ([`App::draw_images`]).
     pub(super) handles: HashMap<String, image::Handle>,
-    /// The level each handle here was decoded at, for the cards whose handle
-    /// is one of ours (not a held picture's).
+    /// The level over the thumbnail of each card that has one, by node id.
     levels: HashMap<String, Level>,
+    /// Each picture's thumbnail, by file: kept while the board is open.
+    thumbs: HashMap<PathBuf, Thumb>,
     /// Each file's full size, as it's drawn (turned by its EXIF), once read;
     /// `None` for one that can't be decoded, which isn't tried again.
     sizes: HashMap<PathBuf, Option<(u32, u32)>>,
     /// Cards with a level on its way. One at a time: another is asked for
     /// once it lands, if the view has moved on meanwhile.
     fetching: HashMap<String, PathBuf>,
+    /// Files with a thumbnail on its way.
+    thumbs_fetching: HashSet<PathBuf>,
+    /// Whether these are still the open board's, for decodes not yet begun.
+    live: Live,
+}
+
+/// Whether the board some pictures are for is still the one open. A decode
+/// waiting its turn for a board since left skips its work, rather than spend
+/// a whole file's decode on a result that's dropped as it lands (it's for the
+/// old `board_epoch`): flipping through boards with ⌘[ queued the pictures of
+/// every board passed. Let go — the board put away, or replaced — it says so.
+struct Live(Arc<AtomicBool>);
+
+impl Default for Live {
+    fn default() -> Self {
+        Live(Arc::new(AtomicBool::new(true)))
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
 }
 
 impl Images {
+    /// Forgets what was on its way, for a board being put away: whatever it
+    /// was is dropped as it lands (it's for that board's epoch), or skipped if
+    /// it hasn't begun, and a card left marked as fetching would never be
+    /// asked for again on return.
+    pub(super) fn forget_in_flight(&mut self) {
+        self.fetching.clear();
+        self.thumbs_fetching.clear();
+        self.live = Live::default();
+    }
+
     /// Whether card `id` has a picture to draw, or one on its way.
     #[cfg(test)]
     pub(super) fn asked_for(&self, id: &str) -> bool {
         self.handles.contains_key(id) || self.fetching.contains_key(id)
     }
 
-    /// The halvings card `id`'s picture is drawn at, if it has one.
+    /// The halvings card `id`'s level is at, if it has one over its thumbnail.
     #[cfg(test)]
     pub(super) fn step_of(&self, id: &str) -> Option<u8> {
         self.levels.get(id).map(|level| level.step)
@@ -80,7 +133,7 @@ impl Images {
     /// Whether a picture is still on its way to some card.
     #[cfg(test)]
     pub(super) fn busy(&self) -> bool {
-        !self.fetching.is_empty()
+        !self.fetching.is_empty() || !self.thumbs_fetching.is_empty()
     }
 }
 
@@ -90,8 +143,15 @@ struct Level {
     step: u8,
     /// The file it's of — a card can be pointed at another.
     path: PathBuf,
+    handle: image::Handle,
     /// Holds it on the GPU while it's installed.
     _pin: image::Allocation,
+}
+
+/// A picture's thumbnail: pixels in its handle, uploaded when drawn.
+struct Thumb {
+    handle: image::Handle,
+    bytes: usize,
 }
 
 /// What a decode is asked for.
@@ -107,12 +167,30 @@ pub(super) enum Target {
 /// A decode's result.
 #[derive(Debug, Clone)]
 pub(crate) enum Decoded {
-    /// Full size, which iced decodes from the path itself.
-    Full { size: (u32, u32) },
-    /// `step` halvings of `size`, as RGBA pixels `width` × `height`.
-    Smaller { size: (u32, u32), step: u8, width: u32, height: u32, pixels: Vec<u8> },
+    /// The file's `size`, and what was asked of it: a level — `full`, for iced
+    /// to decode from the path, or `level`'s pixels, or neither where the
+    /// thumbnail serves — and the thumbnail, if asked for.
+    Read { size: (u32, u32), full: bool, level: Option<Pixels>, thumb: Option<Pixels> },
     /// Not a picture this can read.
     Unreadable,
+    /// Not decoded: for a board since left.
+    Skipped,
+}
+
+/// A picture `step` halvings down, as RGBA.
+#[derive(Clone)]
+pub(crate) struct Pixels {
+    step: u8,
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+/// Its size, not its megabytes of pixels.
+impl fmt::Debug for Pixels {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Pixels {{ step: {}, {}×{} }}", self.step, self.width, self.height)
+    }
 }
 
 /// One image card on screen, for a pass of [`App::refresh_images`].
@@ -128,19 +206,20 @@ struct Shown {
 
 impl App {
     /// Asks for each image card on screen at the level it's drawn at, within
-    /// the budget, and lets go of the ones that have left the screen. Runs
-    /// with every refresh of the text bitmaps — every pan and zoom.
+    /// the budget, lets the ones that have left the screen fall back to their
+    /// thumbnails, and asks for the thumbnails not yet had. Runs with every
+    /// refresh of the text bitmaps — every pan and zoom.
     pub(super) fn refresh_images(&mut self) -> Task<Message> {
         let shown = self.images_shown();
-        let held = self.held_image_cards();
+        let waiting = self.thumbs_waiting();
         let images = &mut self.images;
-        // Off screen, or showing another file now: let go.
+        // Off screen, or showing another file now: back to the thumbnail.
         let wanted: HashMap<&str, &Shown> = shown.iter().map(|card| (card.id.as_str(), card)).collect();
         images.levels.retain(|id, level| wanted.get(id.as_str()).is_some_and(|card| card.path == level.path));
         images.fetching.retain(|id, path| wanted.get(id.as_str()).is_some_and(|card| card.path == *path));
-        images.handles.retain(|id, _| images.levels.contains_key(id) || held.contains(id));
 
-        // The step each card would have, then the budget's say.
+        // The step each card would have, then the budget's say over what
+        // the thumbnails leave.
         let mut plan: Vec<Planned> = shown
             .iter()
             .enumerate()
@@ -148,38 +227,65 @@ impl App {
                 let size = (*images.sizes.get(&card.path)?)?;
                 // Just off screen is nothing anyone's looking at: first to go.
                 let area = if card.on_screen { card.pixels.0 * card.pixels.1 } else { 0.0 };
-                Some(Planned { at, size, step: step_for(size, card.pixels), area, capped: false })
+                let floor = thumb_step(size);
+                Some(Planned { at, size, step: step_for(size, card.pixels), floor, area, capped: false })
             })
             .collect();
-        within_budget(&mut plan, self.config.image_memory_mb as usize * MB);
-        let steps: HashMap<usize, (u8, bool)> = plan.iter().map(|planned| (planned.at, (planned.step, planned.capped))).collect();
+        let thumbs: usize = images.thumbs.values().map(|thumb| thumb.bytes).sum();
+        within_budget(&mut plan, (self.config.image_memory_mb as usize * MB).saturating_sub(thumbs));
+        let steps: HashMap<usize, &Planned> = plan.iter().map(|planned| (planned.at, planned)).collect();
 
         let epoch = self.board_epoch;
+        let live = &images.live.0;
         let mut tasks = Vec::new();
-        for (at, card) in shown.into_iter().enumerate() {
+        for (at, card) in shown.iter().enumerate() {
             if images.fetching.contains_key(&card.id) {
                 continue;
             }
-            let target = match (images.sizes.get(&card.path), steps.get(&at)) {
+            let level = match (images.sizes.get(&card.path), steps.get(&at)) {
                 // Read once and found wanting.
                 (Some(None), _) => continue,
-                (_, Some(&(step, capped))) => {
-                    if images.levels.get(&card.id).is_some_and(|level| serves(level.step, step, capped)) {
-                        continue;
+                (_, Some(planned)) => {
+                    let serving = images.levels.get(&card.id).is_some_and(|level| serves(level.step, planned.step, planned.capped));
+                    if serving {
+                        None
+                    } else if planned.step >= planned.floor {
+                        // The thumbnail is all it needs.
+                        images.levels.remove(&card.id);
+                        None
+                    } else {
+                        // Drawn as it is until the new one lands.
+                        Some(Target::Step(planned.step))
                     }
-                    Target::Step(step)
                 }
-                _ => Target::Covering(card.pixels.0, card.pixels.1),
+                _ => Some(Target::Covering(card.pixels.0, card.pixels.1)),
             };
-            images.fetching.insert(card.id.clone(), card.path.clone());
-            let Shown { id, path, .. } = card;
-            tasks.push(Task::perform(
-                {
-                    let path = path.clone();
-                    async move { decode(&path, target) }
-                },
-                move |decoded| Message::ImageDecoded { epoch, id: id.clone(), path: path.clone(), decoded },
-            ));
+            // A first decode brings the thumbnail along.
+            let thumb = !images.thumbs.contains_key(&card.path) && !images.thumbs_fetching.contains(&card.path);
+            if level.is_none() && !thumb {
+                continue;
+            }
+            if level.is_some() {
+                images.fetching.insert(card.id.clone(), card.path.clone());
+            }
+            if thumb {
+                images.thumbs_fetching.insert(card.path.clone());
+            }
+            tasks.push(fetch(epoch, live, level.map(|_| card.id.clone()), card.path.clone(), level, thumb));
+        }
+        // The rest of the board's thumbnails, nearest first, a few at a time.
+        for path in waiting {
+            if images.thumbs_fetching.len() >= BACKGROUND_THUMBS {
+                break;
+            }
+            if images.thumbs.contains_key(&path) || images.thumbs_fetching.contains(&path) || images.sizes.get(&path) == Some(&None) {
+                continue;
+            }
+            images.thumbs_fetching.insert(path.clone());
+            tasks.push(fetch(epoch, live, None, path, None, true));
+        }
+        if self.draw_images() {
+            self.cache.clear();
         }
         Task::batch(tasks)
     }
@@ -219,22 +325,62 @@ impl App {
         shown
     }
 
-    /// The ids of the cards showing a held picture (the welcome board's),
-    /// drawn as held rather than decoded: they have no file to decode.
-    fn held_image_cards(&self) -> Vec<String> {
-        self.nodes
+    /// The board's pictures without a thumbnail, nearest the middle of the
+    /// window first: the next to come on screen.
+    fn thumbs_waiting(&self) -> Vec<PathBuf> {
+        let middle = Point::new(self.camera.viewport.width / 2.0, self.camera.viewport.height / 2.0);
+        let mut waiting: Vec<(f32, PathBuf)> = self
+            .nodes
             .iter()
-            .filter(|node| node.file.as_ref().is_some_and(|file| self.held_images.contains_key(file)))
-            .map(|node| node.id.clone())
-            .collect()
+            .filter(|node| node.node_kind() == NodeKind::Image)
+            .filter_map(|node| {
+                let file = node.file.as_ref()?;
+                let path = self.base_path.join(file);
+                if self.held_images.contains_key(file) || self.images.thumbs.contains_key(&path) {
+                    return None;
+                }
+                Some((self.camera.rect_to_screen(node_world_rect(node)).center().distance(middle), path))
+            })
+            .collect();
+        waiting.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut seen = HashSet::new();
+        waiting.into_iter().map(|(_, path)| path).filter(|path| seen.insert(path.clone())).collect()
     }
 
-    /// Brings the handles into line with `self.nodes`, after they've been
+    /// Points each image card at what it draws: its level, else its
+    /// picture's thumbnail, else — the welcome board's — a held picture.
+    /// Whether any changed: the scene keeps what it drew, and has to be
+    /// drawn again.
+    fn draw_images(&mut self) -> bool {
+        let mut handles = HashMap::new();
+        for node in self.nodes.iter().filter(|node| node.node_kind() == NodeKind::Image) {
+            let Some(file) = node.file.as_ref() else {
+                continue;
+            };
+            let handle = if let Some(held) = self.held_images.get(file) {
+                held.handle.clone()
+            } else if let Some(level) = self.images.levels.get(&node.id) {
+                level.handle.clone()
+            } else if let Some(thumb) = self.images.thumbs.get(&self.base_path.join(file)) {
+                thumb.handle.clone()
+            } else {
+                continue;
+            };
+            handles.insert(node.id.clone(), handle);
+        }
+        let changed = handles.len() != self.images.handles.len()
+            || handles.iter().any(|(id, handle)| self.images.handles.get(id).map(image::Handle::id) != Some(handle.id()));
+        self.images.handles = handles;
+        changed
+    }
+
+    /// Brings the pictures into line with `self.nodes`, after they've been
     /// replaced — an undo, a change merged from disk, another vault root: a
     /// card still showing the file it was keeps its level (made from pixels,
     /// a level's handle has an id of its own, and a new one would be
-    /// uploaded again), a held picture is drawn as held, and the rest go.
-    /// [`Self::refresh_images`] asks for what's on screen.
+    /// uploaded again), a file still on the board its thumbnail, a held
+    /// picture is drawn as held, and the rest go. [`Self::refresh_images`]
+    /// asks for what's missing.
     pub(super) fn sync_images(&mut self) {
         let files: HashMap<&str, PathBuf> = self
             .nodes
@@ -242,52 +388,69 @@ impl App {
             .filter(|node| node.node_kind() == NodeKind::Image)
             .filter_map(|node| Some((node.id.as_str(), self.base_path.join(node.file.as_ref()?))))
             .collect();
+        let in_use: HashSet<&PathBuf> = files.values().collect();
         let images = &mut self.images;
         images.levels.retain(|id, level| files.get(id.as_str()) == Some(&level.path));
         images.fetching.retain(|id, path| files.get(id.as_str()) == Some(path));
-        images.handles.retain(|id, _| images.levels.contains_key(id));
-        for node in &self.nodes {
-            if let Some(held) = node.file.as_ref().and_then(|file| self.held_images.get(file)) {
-                images.handles.insert(node.id.clone(), held.handle.clone());
-            }
+        images.thumbs.retain(|path, _| in_use.contains(path));
+        if self.draw_images() {
+            self.cache.clear();
         }
     }
 
-    /// A decode has finished: a level smaller than full is handed to the GPU,
-    /// a full one asked of iced from the path. Either is installed once it's
-    /// there ([`Self::image_installed`]), so the card draws what it had until
-    /// then rather than nothing.
-    pub(super) fn image_decoded(&mut self, epoch: u64, id: String, path: PathBuf, decoded: Decoded) -> Task<Message> {
+    /// A decode has finished: a thumbnail is kept and drawn at once; a level
+    /// smaller than full is handed to the GPU, a full one asked of iced from
+    /// the path — either installed once it's there ([`Self::image_installed`]),
+    /// so the card draws what it had until then.
+    pub(super) fn image_decoded(&mut self, epoch: u64, id: Option<String>, path: PathBuf, decoded: Decoded) -> Task<Message> {
         if epoch != self.board_epoch {
             return Task::none();
         }
-        let (handle, step) = match decoded {
-            Decoded::Unreadable => {
-                self.images.sizes.insert(path, None);
-                self.images.fetching.remove(&id);
-                return Task::none();
-            }
-            Decoded::Full { size } => {
-                self.images.sizes.insert(path.clone(), Some(size));
-                (image::Handle::from_path(&path), 0)
-            }
-            Decoded::Smaller { size, step, width, height, pixels } => {
-                self.images.sizes.insert(path.clone(), Some(size));
-                (image::Handle::from_rgba(width, height, pixels), step)
-            }
-        };
         // Let go of while it was decoding: off screen, or another file now.
-        if self.images.fetching.get(&id) != Some(&path) {
+        let id = id.filter(|id| self.images.fetching.get(id) == Some(&path));
+        let Decoded::Read { size, full, level, thumb } = decoded else {
+            if matches!(decoded, Decoded::Unreadable) {
+                self.images.sizes.insert(path.clone(), None);
+            }
+            self.images.thumbs_fetching.remove(&path);
+            if let Some(id) = id {
+                self.images.fetching.remove(&id);
+            }
             return Task::none();
+        };
+        self.images.sizes.insert(path.clone(), Some(size));
+        if let Some(Pixels { width, height, pixels, .. }) = thumb {
+            self.images.thumbs_fetching.remove(&path);
+            let bytes = pixels.len();
+            self.images.thumbs.insert(path.clone(), Thumb { handle: image::Handle::from_rgba(width, height, pixels), bytes });
         }
-        image::allocate(handle.clone()).map(move |allocation| Message::ImageInstalled {
-            epoch,
-            id: id.clone(),
-            path: path.clone(),
-            step,
-            handle: handle.clone(),
-            allocation: allocation.ok(),
-        })
+        let mut tasks = Vec::new();
+        if let Some(id) = id {
+            let level = if full {
+                Some((image::Handle::from_path(&path), 0))
+            } else {
+                level.map(|Pixels { step, width, height, pixels }| (image::Handle::from_rgba(width, height, pixels), step))
+            };
+            match level {
+                Some((handle, step)) => tasks.push(image::allocate(handle.clone()).map(move |allocation| {
+                    Message::ImageInstalled {
+                        epoch,
+                        id: id.clone(),
+                        path: path.clone(),
+                        step,
+                        handle: handle.clone(),
+                        allocation: allocation.ok(),
+                    }
+                })),
+                // Small enough that the thumbnail serves.
+                None => {
+                    self.images.fetching.remove(&id);
+                }
+            }
+        }
+        // And the next thumbnail, or what the size just learned allows.
+        tasks.push(self.refresh_images());
+        Task::batch(tasks)
     }
 
     /// A level is on the GPU: the card draws it from now on, and the one it
@@ -306,16 +469,25 @@ impl App {
         }
         self.images.fetching.remove(&id);
         let Some(pin) = allocation else {
-            self.images.sizes.insert(path, None);
             return Task::none();
         };
-        self.images.handles.insert(id.clone(), handle);
-        self.images.levels.insert(id, Level { step, path, _pin: pin });
-        self.cache.clear();
-        // The view may have moved on while it decoded, and a size learned
-        // here may change what the budget allows the rest.
+        self.images.levels.insert(id, Level { step, path, handle, _pin: pin });
+        // The view may have moved on while it decoded.
         self.refresh_images()
     }
+}
+
+/// Decodes `path` off the main thread, for card `id`'s level (if any) and
+/// the picture's thumbnail (if `thumb`) — if the board is still `live` when
+/// its turn comes.
+fn fetch(epoch: u64, live: &Arc<AtomicBool>, id: Option<String>, path: PathBuf, level: Option<Target>, thumb: bool) -> Task<Message> {
+    Task::perform(
+        {
+            let (path, live) = (path.clone(), Arc::clone(live));
+            async move { if live.load(Ordering::Relaxed) { decode(&path, level, thumb) } else { Decoded::Skipped } }
+        },
+        move |decoded| Message::ImageDecoded { epoch, id, path, decoded },
+    )
 }
 
 /// A card's place in the budget.
@@ -324,6 +496,8 @@ struct Planned {
     at: usize,
     size: (u32, u32),
     step: u8,
+    /// Its thumbnail's step: at or past it, the card costs nothing more.
+    floor: u8,
     /// Device pixels it covers on screen: the smallest step down first.
     area: f32,
     /// Stepped down below what it needs, by the budget.
@@ -335,20 +509,21 @@ fn halved((width, height): (u32, u32), step: u8) -> (u32, u32) {
     ((width >> step).max(1), (height >> step).max(1))
 }
 
-/// The most halvings `size` can take before its longer side drops under
-/// [`MIN_SIDE`].
-fn max_step(size: (u32, u32)) -> u8 {
+/// The thumbnail's step: the most halvings `size` can take with its longer
+/// side still at least [`THUMB_SIDE`]. Nothing is drawn from less.
+fn thumb_step(size: (u32, u32)) -> u8 {
     let mut step = 0;
-    while step < 16 && halved(size, step + 1).0.max(halved(size, step + 1).1) >= MIN_SIDE {
+    while step < 16 && halved(size, step + 1).0.max(halved(size, step + 1).1) >= THUMB_SIDE {
         step += 1;
     }
     step
 }
 
-/// The most halvings of `size` that still cover `pixels` on screen.
+/// The most halvings of `size` that still cover `pixels` on screen — no more
+/// than the thumbnail's, which is had anyway.
 pub(super) fn step_for(size: (u32, u32), pixels: (f32, f32)) -> u8 {
     let mut step = 0;
-    while step < max_step(size) {
+    while step < thumb_step(size) {
         let (width, height) = halved(size, step + 1);
         if (width as f32) < pixels.0 || (height as f32) < pixels.1 {
             break;
@@ -366,6 +541,11 @@ fn cost(size: (u32, u32), step: u8) -> usize {
     if step == 0 { bytes } else { 2 * bytes }
 }
 
+/// What a planned card costs over its thumbnail: nothing at or past it.
+fn cost_over_thumb(planned: &Planned) -> usize {
+    if planned.step >= planned.floor { 0 } else { cost(planned.size, planned.step) }
+}
+
 /// Whether a level `have` halvings down still serves where `want` are wanted:
 /// sharp enough, and no more than a step sharper than it need be — so a small
 /// zoom back out doesn't decode it again. Held to the budget's step exactly,
@@ -374,20 +554,20 @@ fn serves(have: u8, want: u8, capped: bool) -> bool {
     have <= want && (have + 1 >= want) && !(capped && have < want)
 }
 
-/// Steps cards down until all of them fit in `budget` bytes: the smallest on
-/// screen first, each as far as it goes before the next, so the card being
-/// looked at — the largest — is the last to lose anything.
+/// Steps cards down until their levels fit in `budget` bytes: the smallest
+/// on screen first, each as far as its thumbnail before the next, so the card
+/// being looked at — the largest — is the last to lose anything.
 fn within_budget(plan: &mut [Planned], budget: usize) {
-    let mut total: usize = plan.iter().map(|planned| cost(planned.size, planned.step)).sum();
+    let mut total: usize = plan.iter().map(cost_over_thumb).sum();
     let mut order: Vec<usize> = (0..plan.len()).collect();
     order.sort_by(|&a, &b| plan[a].area.total_cmp(&plan[b].area));
     for at in order {
         let planned = &mut plan[at];
-        while total > budget && planned.step < max_step(planned.size) {
-            total -= cost(planned.size, planned.step);
+        while total > budget && planned.step < planned.floor {
+            total -= cost_over_thumb(planned);
             planned.step += 1;
             planned.capped = true;
-            total += cost(planned.size, planned.step);
+            total += cost_over_thumb(planned);
         }
         if total <= budget {
             break;
@@ -395,12 +575,12 @@ fn within_budget(plan: &mut [Planned], budget: usize) {
     }
 }
 
-/// Decodes the picture at `path` for `target`. Full size is left to iced,
-/// which decodes a path itself, so only its size is read; smaller, it's
-/// decoded here, averaged down, and turned the way its EXIF says, as iced's
-/// own loader turns it — or the card would turn as it reached full size.
-/// Averaged down before it's turned, so only the small one is turned.
-pub(super) fn decode(path: &Path, target: Target) -> Decoded {
+/// Decodes the picture at `path` for a `level` and its thumbnail. Full size
+/// is left to iced, which decodes a path itself, so only its size is read;
+/// smaller, it's decoded here, averaged down, and turned the way its EXIF
+/// says, as iced's own loader turns it — or the card would turn as it reached
+/// full size. Averaged down before it's turned, so only the small one is.
+pub(super) fn decode(path: &Path, level: Option<Target>, thumb: bool) -> Decoded {
     use ::image::ImageDecoder as _;
     use ::image::metadata::Orientation;
 
@@ -418,22 +598,30 @@ pub(super) fn decode(path: &Path, target: Target) -> Decoded {
         Orientation::Rotate90 | Orientation::Rotate270 | Orientation::Rotate90FlipH | Orientation::Rotate270FlipH
     );
     let size = if turned { (stored.1, stored.0) } else { stored };
-    let step = match target {
-        Target::Step(step) => step.min(max_step(size)),
+    let floor = thumb_step(size);
+    let step = level.map(|target| match target {
+        Target::Step(step) => step.min(floor),
         Target::Covering(width, height) => step_for(size, (width, height)),
-    };
-    if step == 0 {
-        return Decoded::Full { size };
+    });
+    // Full size is iced's to decode — unless it's no bigger than a
+    // thumbnail, which it then is; a level at the thumbnail's step is it.
+    let full = step == Some(0) && floor > 0;
+    let smaller = step.filter(|&step| step > 0 && step < floor);
+    if smaller.is_none() && !thumb {
+        return Decoded::Read { size, full, level: None, thumb: None };
     }
     let Ok(picture) = ::image::DynamicImage::from_decoder(decoder) else {
         return Decoded::Unreadable;
     };
-    let (width, height) = halved(stored, step);
-    let mut small = picture.thumbnail_exact(width, height);
-    small.apply_orientation(orientation);
-    let small = small.into_rgba8();
-    let (width, height) = small.dimensions();
-    Decoded::Smaller { size, step, width, height, pixels: small.into_raw() }
+    let shrink = |step: u8| {
+        let (width, height) = halved(stored, step);
+        let mut small = picture.thumbnail_exact(width, height);
+        small.apply_orientation(orientation);
+        let small = small.into_rgba8();
+        let (width, height) = small.dimensions();
+        Pixels { step, width, height, pixels: small.into_raw() }
+    };
+    Decoded::Read { size, full, level: smaller.map(shrink), thumb: thumb.then(|| shrink(floor)) }
 }
 
 #[cfg(test)]
@@ -441,24 +629,64 @@ mod tests {
     use super::*;
     use crate::model::CanvasNode;
 
+    const PHOTO: (u32, u32) = (4032, 3024);
+
+    fn file_card(id: &str, file: &str) -> CanvasNode {
+        CanvasNode { kind: "file".to_owned(), text: None, file: Some(file.to_owned()), ..thinkboard_core::fixtures::node(id) }
+    }
+
     #[test]
     fn only_image_cards_on_screen_are_asked_for() {
-        let file = |id: &str, file: &str| CanvasNode {
-            kind: "file".to_owned(),
-            text: None,
-            file: Some(file.to_owned()),
-            ..thinkboard_core::fixtures::node(id)
-        };
-        let far = CanvasNode { x: 100_000.0, ..file("far", "far.png") };
+        let far = CanvasNode { x: 100_000.0, ..file_card("far", "far.png") };
         let app = super::super::update_tests::app_with(
-            vec![file("img", "sketch.png"), file("note", "Ideas.md"), file("doc", "paper.pdf"), far],
+            vec![file_card("img", "sketch.png"), file_card("note", "Ideas.md"), file_card("doc", "paper.pdf"), far],
             Vec::new(),
         );
         let shown: Vec<String> = app.images_shown().into_iter().map(|card| card.id).collect();
         assert_eq!(shown, ["img"], "an image card, and only one on screen");
     }
 
-    const PHOTO: (u32, u32) = (4032, 3024);
+    #[test]
+    fn a_card_off_screen_falls_back_to_its_thumbnail() {
+        // Zoomed in, then back out: the cards passed had let go of their
+        // pictures and were drawn empty until decoded again.
+        let dir = std::env::temp_dir().join(format!("thinkboard-images-thumb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("picture.png");
+        ::image::RgbImage::from_pixel(1024, 512, ::image::Rgb([90, 160, 220])).save(&path).unwrap();
+        let card = CanvasNode { width: 512.0, height: 256.0, ..file_card("img", "picture.png") };
+        let mut app = super::super::update_tests::app_with(vec![card], Vec::new());
+        app.base_path = dir.clone();
+
+        let _ = app.refresh_images();
+        assert!(app.images.asked_for("img"));
+        // What the task would bring back: the level, and the thumbnail along.
+        let decoded = decode(&path, Some(Target::Covering(1024.0, 512.0)), true);
+        assert!(matches!(&decoded, Decoded::Read { thumb: Some(thumb), .. } if thumb.width.max(thumb.height) < 2 * THUMB_SIDE));
+        let _ = app.image_decoded(app.board_epoch, Some("img".to_owned()), path.clone(), decoded);
+        assert!(app.images.handles.contains_key("img"), "drawn from its thumbnail at once");
+
+        // Far off screen, and back: drawn from the thumbnail throughout.
+        app.camera.offset.x -= 100_000.0;
+        let _ = app.refresh_images();
+        assert!(app.images.handles.contains_key("img"), "kept off screen");
+        app.camera.offset.x += 100_000.0;
+        let _ = app.refresh_images();
+        assert!(app.images.handles.contains_key("img"), "drawn as it comes back");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_board_put_away_or_replaced_skips_the_decodes_it_queued() {
+        let mut images = Images::default();
+        let queued = Arc::clone(&images.live.0);
+        images.forget_in_flight();
+        assert!(!queued.load(Ordering::Relaxed), "put away: what it queued is skipped");
+        assert!(images.live.0.load(Ordering::Relaxed), "and brought back, it asks afresh");
+        let queued = Arc::clone(&images.live.0);
+        drop(images);
+        assert!(!queued.load(Ordering::Relaxed), "replaced by another board's");
+    }
 
     #[test]
     fn a_card_gets_the_fewest_pixels_that_cover_it() {
@@ -472,10 +700,12 @@ mod tests {
         assert_eq!(step_for(PHOTO, (3456.0, 2592.0)), 0);
         // A card stretched taller than the picture is wanted by its height.
         assert_eq!(step_for(PHOTO, (100.0, 1000.0)), 1);
-        // Tiny on screen stops at the smallest level worth having.
-        let step = step_for(PHOTO, (4.0, 3.0));
-        assert!(halved(PHOTO, step).0 >= MIN_SIDE && halved(PHOTO, step + 1).0 < MIN_SIDE);
-        assert_eq!(step_for((40, 30), (4.0, 3.0)), 0);
+        // Tiny on screen stops at the thumbnail: 252 × 189 for a phone photo.
+        assert_eq!(step_for(PHOTO, (4.0, 3.0)), thumb_step(PHOTO));
+        assert_eq!(halved(PHOTO, thumb_step(PHOTO)), (252, 189));
+        // A picture no bigger than a thumbnail is its own.
+        assert_eq!(thumb_step((200, 150)), 0);
+        assert_eq!(step_for((200, 150), (4.0, 3.0)), 0);
     }
 
     #[test]
@@ -489,21 +719,28 @@ mod tests {
 
     #[test]
     fn the_budget_steps_down_the_smallest_on_screen_first() {
-        let planned = |at, step, area| Planned { at, size: PHOTO, step, area, capped: false };
+        let floor = thumb_step(PHOTO);
+        let planned = |at, step, area| Planned { at, size: PHOTO, step, floor, area, capped: false };
         // One photo looked at closely, three small beside it.
-        let mut plan = vec![planned(0, 3, 200.0), planned(1, 0, 9000.0), planned(2, 3, 100.0), planned(3, 3, 300.0)];
+        let mut plan = vec![planned(0, 2, 200.0), planned(1, 0, 9000.0), planned(2, 2, 100.0), planned(3, 2, 300.0)];
         let full = cost(PHOTO, 0);
-        within_budget(&mut plan, full + 3 * cost(PHOTO, 4));
+        let budget = full + 2 * cost(PHOTO, 3);
+        within_budget(&mut plan, budget);
         assert_eq!(plan[1].step, 0, "the one looked at keeps full size");
         assert!(!plan[1].capped);
-        assert!(plan.iter().map(|p| cost(p.size, p.step)).sum::<usize>() <= full + 3 * cost(PHOTO, 4));
-        assert!(plan[2].capped && plan[2].step > 3, "the smallest stepped down");
+        assert!(plan.iter().map(cost_over_thumb).sum::<usize>() <= budget);
+        assert!(plan[2].capped && plan[2].step == floor, "the smallest stepped down to its thumbnail");
 
         // Over budget with the large one alone: it steps down too.
         let mut alone = vec![planned(0, 0, 9000.0)];
         within_budget(&mut alone, full / 2);
         assert_eq!(alone[0].step, 1);
         assert!(alone[0].capped);
+
+        // With nothing over the thumbnails left, every card is its thumbnail.
+        let mut broke = vec![planned(0, 0, 9000.0), planned(1, 2, 10.0)];
+        within_budget(&mut broke, 0);
+        assert!(broke.iter().all(|p| p.step == floor));
 
         // Under budget, nothing changes.
         let mut roomy = vec![planned(0, 0, 9000.0), planned(1, 3, 10.0)];
@@ -513,27 +750,37 @@ mod tests {
 
     #[test]
     fn a_photo_is_decoded_small_and_turned_as_its_exif_says() {
-        // A JPEG stored 64×32, its EXIF saying to turn it a quarter: drawn
-        // 32×64, at full size and smaller alike.
+        // A JPEG stored 1024×512, its EXIF saying to turn it a quarter: drawn
+        // 512×1024, at full size and smaller alike, its thumbnail too.
         let dir = std::env::temp_dir().join(format!("thinkboard-images-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("turned.jpg");
-        std::fs::write(&path, jpeg_turned_a_quarter(256, 128)).unwrap();
+        std::fs::write(&path, jpeg_turned_a_quarter(1024, 512)).unwrap();
 
-        match decode(&path, Target::Step(0)) {
-            Decoded::Full { size } => assert_eq!(size, (128, 256)),
-            other => panic!("{other:?}"),
-        }
-        match decode(&path, Target::Covering(64.0, 128.0)) {
-            Decoded::Smaller { size, step, width, height, pixels } => {
-                assert_eq!(size, (128, 256));
-                assert_eq!(step, 1);
-                assert_eq!((width, height), (64, 128));
-                assert_eq!(pixels.len(), 64 * 128 * 4);
+        match decode(&path, Some(Target::Step(0)), false) {
+            Decoded::Read { size, full, level, thumb } => {
+                assert_eq!(size, (512, 1024));
+                assert!(full && level.is_none() && thumb.is_none(), "only read, for iced to decode");
             }
             other => panic!("{other:?}"),
         }
-        assert!(matches!(decode(&dir.join("missing.jpg"), Target::Step(1)), Decoded::Unreadable));
+        match decode(&path, Some(Target::Covering(256.0, 512.0)), true) {
+            Decoded::Read { size, full, level: Some(level), thumb: Some(thumb) } => {
+                assert_eq!(size, (512, 1024));
+                assert!(!full);
+                assert_eq!((level.step, level.width, level.height), (1, 256, 512));
+                assert_eq!(level.pixels.len(), 256 * 512 * 4);
+                // 1024 halves to 128 on its longer side, three times.
+                assert_eq!((thumb.step, thumb.width, thumb.height), (3, 64, 128));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Small enough on screen that the thumbnail serves: no level.
+        match decode(&path, Some(Target::Covering(10.0, 10.0)), false) {
+            Decoded::Read { full, level, .. } => assert!(!full && level.is_none()),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(decode(&dir.join("missing.jpg"), Some(Target::Step(1)), true), Decoded::Unreadable));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

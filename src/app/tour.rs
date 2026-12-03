@@ -2179,9 +2179,11 @@ fn card_kinds() {
 
 /// Pictures decoded at the size they're shown at: four large ones fitted to
 /// the window, each a few halvings down; one zoomed in on until it fills the
-/// window, decoded again at full size; and back out, small again. Each
-/// shot's notes say what each card holds. The rings are fine enough that a
-/// level too small for its card shows as mush.
+/// window, decoded again at full size; further in, the others far off screen
+/// and back to their thumbnails; and straight back out, filmed, each card
+/// coming on drawn from its thumbnail, not empty. Each shot's notes say what each
+/// card holds. The rings are fine enough that a level too small for its card
+/// shows as mush.
 fn photos() {
     let dir = std::env::temp_dir().join(format!("thinkboard-tour-photos-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2214,6 +2216,7 @@ fn photos() {
                 let id = format!("photo-{n}");
                 match tour.app.images.step_of(&id) {
                     Some(step) => format!("{id} 1/{}", 1 << step),
+                    None if tour.app.images.handles.contains_key(&id) => format!("{id} thumbnail"),
                     None => format!("{id} none"),
                 }
             })
@@ -2233,7 +2236,17 @@ fn photos() {
     tour.settle();
     tour.shot("filling-the-window");
     tour.note(&levels(&tour));
-    tour.send(Message::FitBoard);
+    // Further in, the others far off screen: back to their thumbnails.
+    let fitted = tour.app.camera.zoom / factor;
+    tour.send(Message::ZoomBy { factor: 4.0, cursor: middle });
+    tour.settle();
+    tour.note(&levels(&tour));
+    // And straight back out, filmed as it zooms: each card comes on drawn
+    // from its thumbnail, sharpening as its level lands — never empty.
+    let mut back = tour.strip("zooming-back-out", Rectangle::new(Point::ORIGIN, tour.viewport));
+    tour.send(Message::ZoomBy { factor: fitted / tour.app.camera.zoom, cursor: middle });
+    tour.film(&mut back, "zooming out");
+    tour.save(back, 4);
     tour.settle();
     tour.shot("back-out");
     tour.note(&levels(&tour));
