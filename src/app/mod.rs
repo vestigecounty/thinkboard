@@ -53,6 +53,7 @@ mod command;
 mod edit;
 mod ghosts;
 mod history;
+mod images;
 mod picker;
 mod raster;
 mod search;
@@ -390,9 +391,19 @@ pub(crate) enum Message {
     /// A cluster title's bitmap is on the GPU (or couldn't be put there), and
     /// takes over from its live text.
     ClusterTitleUploaded { epoch: u64, generation: u64, index: usize, allocation: Option<image::Allocation> },
-    /// An image on screen on a board being left, held on the GPU for coming
-    /// back to (see `switcher`).
-    ImagePinned(PathBuf, Option<image::Allocation>),
+    /// An image card's picture, decoded for the size it's shown at (see
+    /// `images`), for the board of `epoch`.
+    ImageDecoded { epoch: u64, id: String, path: PathBuf, decoded: images::Decoded },
+    /// That picture is on the GPU (or couldn't be put there), and the card
+    /// draws it from now on.
+    ImageInstalled {
+        epoch: u64,
+        id: String,
+        path: PathBuf,
+        step: u8,
+        handle: image::Handle,
+        allocation: Option<image::Allocation>,
+    },
     /// A press on node `index` let go — after a drag when `moved`, else a click.
     NodeDragEnd { index: usize, moved: bool },
     /// Open a link (from a card's text) in the default browser.
@@ -602,7 +613,8 @@ enum Phase {
 struct App {
     nodes: Vec<CanvasNode>,
     edges: Vec<CanvasEdge>,
-    images: HashMap<String, image::Handle>,
+    /// The image cards' pictures, each decoded at the size it's shown at.
+    images: images::Images,
     /// Images pasted onto a board with nowhere to write them — the welcome
     /// board — keyed by the `file` their node names, and kept in memory as the
     /// board itself is.
@@ -935,23 +947,14 @@ impl App {
         // change goes through. This is the first one.
         iced_graphics::text::set_font_features(theme.font_features);
 
-        let images = document
-            .nodes
-            .iter()
-            .filter(|node| node.node_kind() == NodeKind::Image)
-            .filter_map(|node| {
-                let file = node.file.as_ref()?;
-                let path = base_path.join(file);
-                if !path.exists() {
-                    eprintln!(
-                        "warning: image not found: {} (vault root: {})",
-                        path.display(),
-                        base_path.display()
-                    );
-                }
-                Some((node.id.clone(), image::Handle::from_path(path)))
-            })
-            .collect();
+        for node in document.nodes.iter().filter(|node| node.node_kind() == NodeKind::Image) {
+            let Some(path) = node.file.as_ref().map(|file| base_path.join(file)) else {
+                continue;
+            };
+            if !path.exists() {
+                eprintln!("warning: image not found: {} (vault root: {})", path.display(), base_path.display());
+            }
+        }
 
         // Captured before `config` is moved into the struct below.
         let (min_zoom, max_zoom) = (config.min_zoom, config.max_zoom);
@@ -960,7 +963,8 @@ impl App {
         let mut app = Self {
             nodes: document.nodes,
             edges: document.edges,
-            images,
+            // Asked for at the size they're shown at once there's a view.
+            images: images::Images::default(),
             held_images: HashMap::new(),
             notes: HashMap::new(),
             config,
@@ -1349,7 +1353,10 @@ impl App {
             Message::ClusterTitleUploaded { epoch, generation, index, allocation } => {
                 self.title_uploaded(epoch, generation, index, allocation);
             }
-            Message::ImagePinned(board, allocation) => self.visits.pin(&board, allocation),
+            Message::ImageDecoded { epoch, id, path, decoded } => return self.image_decoded(epoch, id, path, decoded),
+            Message::ImageInstalled { epoch, id, path, step, handle, allocation } => {
+                return self.image_installed(epoch, id, path, step, handle, allocation);
+            }
 
             // --- The document on disk ---
             Message::SaveTick => {

@@ -44,10 +44,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use iced::widget::{canvas, column, container, image, mouse_area, row, text};
+use iced::widget::{canvas, column, container, mouse_area, row, text};
 use iced::{Alignment, Border, Color, Element, Fill, Font, Point, Rectangle, Size, Task, Vector};
 
 use super::arrange::node_world_rect;
+use super::images::Images;
 use super::raster::Clusters;
 use super::{App, Message, chrome};
 use crate::canvas::{board, text_raster};
@@ -150,10 +151,10 @@ pub(super) struct Warm {
     mtime: Option<SystemTime>,
     clusters: Clusters,
     bitmaps: HashMap<usize, text_raster::Snapshot>,
-    /// Its images that were on screen, held on the GPU. Only those: they're
-    /// what a return to the same view draws, and already uploaded, so
-    /// holding them costs nothing that wasn't spent.
-    pins: Vec<image::Allocation>,
+    /// Its image cards' pictures, held on the GPU at the size they were
+    /// shown at: only those on screen have one (`App::refresh_images`), and
+    /// they're what a return to the same view draws, already uploaded.
+    images: Images,
 }
 
 /// Drops `value` on a thread of its own. A board's bitmaps are a great many
@@ -269,14 +270,6 @@ impl Visits {
         }
     }
 
-    /// An image of `board`'s, held on the GPU — if the board is still kept.
-    pub(super) fn pin(&mut self, board: &Path, allocation: Option<image::Allocation>) {
-        let kept = self.warm.iter_mut().find(|(seen, _)| seen == board);
-        if let (Some((_, warm)), Some(allocation)) = (kept, allocation) {
-            warm.pins.push(allocation);
-        }
-    }
-
     /// Lets go of everything kept: what it was computed with — the theme, the
     /// font — has changed.
     pub(super) fn forget_warm(&mut self) {
@@ -353,9 +346,9 @@ impl App {
 
     /// The board on screen is being left: what was computed from it is kept
     /// for coming back to (see [`Warm`]), rather than freed — which also
-    /// takes freeing it off the frame that switches — and its images on
-    /// screen are asked to stay on the GPU.
-    pub(super) fn put_away(&mut self) -> Task<Message> {
+    /// takes freeing it off the frame that switches — its images on screen
+    /// with it, still on the GPU.
+    pub(super) fn put_away(&mut self) {
         let bitmaps = self.rasters.take();
         let bitmaps = if bitmaps.values().map(|bitmap| bitmap.bytes).sum::<usize>() <= WARM_BITMAPS {
             bitmaps
@@ -365,17 +358,9 @@ impl App {
         };
         let clusters = std::mem::take(&mut self.clusters);
         let board = self.canvas_path.clone();
-        let warm = Warm { mtime: self.disk.mtime, clusters, bitmaps, pins: Vec::new() };
-        self.visits.keep_warm(board.clone(), warm);
-        let on_screen = self.nodes.iter().filter(|node| self.node_visible(node));
-        let pins: Vec<Task<Message>> = on_screen
-            .filter_map(|node| self.images.get(&node.id))
-            .map(|handle| {
-                let board = board.clone();
-                image::allocate(handle.clone()).map(move |allocation| Message::ImagePinned(board.clone(), allocation.ok()))
-            })
-            .collect();
-        Task::batch(pins)
+        let images = std::mem::take(&mut self.images);
+        let warm = Warm { mtime: self.disk.mtime, clusters, bitmaps, images };
+        self.visits.keep_warm(board, warm);
     }
 
     /// The board just opened gets what it kept, if it was left unchanged —
@@ -384,7 +369,7 @@ impl App {
     /// every card until a background pass brings them.
     pub(super) fn bring_out(&mut self) -> Task<Message> {
         let warm = self.visits.take_warm(&self.canvas_path, self.disk.mtime);
-        let Some(Warm { clusters, bitmaps, pins, .. }) = warm else {
+        let Some(Warm { clusters, bitmaps, images, .. }) = warm else {
             let clusters = if board::cluster_opacity(self.camera.zoom) > 0.0 {
                 self.clusters_now()
             } else {
@@ -393,9 +378,8 @@ impl App {
             };
             return Task::batch([clusters, self.refresh_snapshots()]);
         };
-        // Drawn in the frame that shows them, they stay as long as they're
-        // drawn; held past it, they'd hold GPU memory nothing is using.
-        drop(pins);
+        self.images = images;
+        self.sync_images();
         let (clusters, titles) = clusters.into_titles();
         self.clusters = clusters;
         self.rasters.restore(bitmaps);
@@ -622,7 +606,7 @@ mod tests {
             mtime: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)),
             clusters: Clusters::default(),
             bitmaps: HashMap::new(),
-            pins: Vec::new(),
+            images: Images::default(),
         };
         let at = |seconds| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
         let mut visits = Visits::default();

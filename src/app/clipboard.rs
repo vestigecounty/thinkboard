@@ -197,12 +197,11 @@ impl App {
             Some(Clip::Files(paths)) => return self.paste_files(&paths, world),
             Some(Clip::Image { width, height, rgba }) => {
                 match self.keep_pasted_image(width, height, rgba) {
-                    Ok((file, handle, id)) => {
+                    Ok((file, id)) => {
                         // Fit the image to a comfortable size, keeping its aspect.
                         let (w, h) =
                             arrange::fit_image_size(width, height, self.config.max_card_width);
                         let center = self.find_free_placement(world, w, h);
-                        self.images.insert(id.clone(), handle);
                         CanvasNode {
                             id,
                             kind: "file".to_owned(),
@@ -249,6 +248,9 @@ impl App {
         arrange::snap_node_geometry(&mut node, self.snap_grid());
         let rect = arrange::node_world_rect(&node);
         self.nodes.push(node);
+        // A picture held in memory is drawn as held; one written to a file is
+        // decoded at the size it's shown at, by the refresh below.
+        self.sync_images();
         let index = self.nodes.len() - 1;
         self.spawning.insert(index, Instant::now());
         self.mark_dirty();
@@ -288,7 +290,7 @@ impl App {
         for mut node in clip.nodes {
             let new_id = model::random_id();
             id_map.insert(node.id.clone(), new_id.clone());
-            node.id = new_id.clone();
+            node.id = new_id;
             node.x += dx;
             node.y += dy;
             arrange::snap_node_geometry(&mut node, self.snap_grid());
@@ -306,30 +308,19 @@ impl App {
             {
                 node.file = Some(brought);
             }
-            // File nodes reference the same image on disk; load its handle.
-            if let Some(file) = node.file.clone() {
-                // Unless it was only ever in memory, copied off the welcome
-                // board: a board with a folder writes it there, as a paste
-                // onto it would have.
-                let handle = match self.held_images.get(&file) {
-                    // Copied within the welcome board: the same picture, still held.
-                    Some(held) if self.scratch => held.handle.clone(),
-                    Some(held) => {
-                        let (width, height, rgba) = (held.width, held.height, held.rgba.clone());
-                        match self.keep_pasted_image(width, height, rgba) {
-                            Ok((file, handle, _)) => {
-                                node.file = Some(file);
-                                handle
-                            }
-                            Err(error) => {
-                                eprintln!("paste: could not save image ({error})");
-                                image::Handle::from_path(self.base_path.as_path().join(&file))
-                            }
-                        }
-                    }
-                    None => image::Handle::from_path(self.base_path.as_path().join(&file)),
-                };
-                self.images.insert(new_id, handle);
+            // File nodes reference the same image on disk, which the refresh
+            // below decodes at the size it's shown at — unless it was only
+            // ever in memory, copied off the welcome board: a board with a
+            // folder writes it there, as a paste onto it would have. Copied
+            // within the welcome board, it's the same picture, still held.
+            if !self.scratch
+                && let Some(held) = node.file.as_ref().and_then(|file| self.held_images.get(file))
+            {
+                let (width, height, rgba) = (held.width, held.height, held.rgba.clone());
+                match self.keep_pasted_image(width, height, rgba) {
+                    Ok((file, _)) => node.file = Some(file),
+                    Err(error) => eprintln!("paste: could not save image ({error})"),
+                }
             }
             self.nodes.push(node);
             let index = self.nodes.len() - 1;
@@ -350,6 +341,7 @@ impl App {
         // copied and pasted said "(note not found)" until the board reloaded.
         let notes = self.load_notes(&self.nodes[first..]);
         self.notes.extend(notes);
+        self.sync_images();
 
         self.selected = selection;
         self.selected_edge = None;
@@ -465,7 +457,7 @@ impl App {
         let picture = ::image::open(path).ok()?.into_rgba8();
         let (width, height) = (picture.width() as usize, picture.height() as usize);
         match self.keep_pasted_image(width, height, picture.into_raw()) {
-            Ok((file, _, _)) => Some((file, width, height)),
+            Ok((file, _)) => Some((file, width, height)),
             Err(error) => {
                 eprintln!("paste: could not save image ({error})");
                 None
@@ -481,20 +473,14 @@ impl App {
     /// Keeps a pasted image: as a PNG in the canvas file's directory, or — on
     /// the welcome board, which has none — in memory (see [`HeldImage`]).
     /// Returns the node's `file` value (relative to the vault base, as
-    /// Obsidian stores it), the handle to draw it with, and a fresh node id
-    /// reused as the file stem.
-    fn keep_pasted_image(
-        &mut self,
-        width: usize,
-        height: usize,
-        rgba: Vec<u8>,
-    ) -> Result<(String, image::Handle, String), String> {
+    /// Obsidian stores it) and a fresh node id reused as the file stem.
+    fn keep_pasted_image(&mut self, width: usize, height: usize, rgba: Vec<u8>) -> Result<(String, String), String> {
         let id = model::random_id();
         let name = format!("pasted-{id}.png");
         if self.scratch {
             let handle = image::Handle::from_rgba(width as u32, height as u32, rgba.clone());
-            self.held_images.insert(name.clone(), HeldImage { width, height, rgba, handle: handle.clone() });
-            return Ok((name, handle, id));
+            self.held_images.insert(name.clone(), HeldImage { width, height, rgba, handle });
+            return Ok((name, id));
         }
         let path = self.board_folder().join(&name);
         // `::image` (the crate) — `image` alone resolves to `iced::widget::image`.
@@ -508,7 +494,7 @@ impl App {
         .map_err(|e| e.to_string())?;
 
         let file = super::canvas_file::vault_relative(&path, self.base_path.as_path());
-        Ok((file, image::Handle::from_path(path), id))
+        Ok((file, id))
     }
 }
 

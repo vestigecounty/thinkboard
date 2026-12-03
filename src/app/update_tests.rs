@@ -3758,7 +3758,7 @@ fn what_another_app_copied_is_pasted_whole_and_in_view() {
     // An undo and redo rebuild the image handles; it's still there after.
     send(&mut app, Message::Undo);
     send(&mut app, Message::Redo);
-    assert!(app.images.contains_key(&app.nodes[0].id));
+    assert!(app.images.handles.contains_key(&app.nodes[0].id));
 
     // Copied from there onto a board with a folder, it's written there.
     send(&mut app, Message::SelectNode(Some(0)));
@@ -3813,11 +3813,11 @@ fn files_copied_in_a_file_manager_are_pasted_as_themselves() {
     assert_eq!(copied.file.as_deref(), Some("photo 1.jpg"));
     assert_eq!(std::fs::read(vault.join("photo 1.jpg")).unwrap(), std::fs::read(&photo).unwrap());
     assert_eq!(copied.width / copied.height, 2.0, "the picture's shape: {}×{}", copied.width, copied.height);
-    assert!(app.images.contains_key(&copied.id));
+    assert!(app.images.asked_for(&copied.id), "decoded at the size it's shown at");
 
     // From inside it: used where it lies.
     assert_eq!(app.nodes[1].file.as_deref(), Some("attachments/inside.png"));
-    assert!(app.images.contains_key(&app.nodes[1].id));
+    assert!(app.images.asked_for(&app.nodes[1].id));
 
     // A note shows its text, by the same rule: where it lies inside the
     // vault, copied in from outside it.
@@ -3844,7 +3844,7 @@ fn files_copied_in_a_file_manager_are_pasted_as_themselves() {
     *clipboard::system::held() = Some(clipboard::Clip::Files(vec![photo.clone(), ideas.clone()]));
     send(&mut app, Message::Paste { world: Point::ORIGIN });
     assert_eq!(app.nodes[0].file.as_deref(), Some(photo.to_string_lossy().as_ref()));
-    assert!(app.images.contains_key(&app.nodes[0].id));
+    assert!(app.images.asked_for(&app.nodes[0].id));
     assert_eq!(app.nodes[1].file.as_deref(), Some(ideas.to_string_lossy().as_ref()));
     assert_eq!(app.notes.get(&app.nodes[1].id).map(String::as_str), Some("Take the 28 tram early"));
 

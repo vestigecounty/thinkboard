@@ -5,7 +5,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path as FsPath, PathBuf};
 
-use iced::widget::image;
 use iced::{Task, window};
 use thinkboard_core::merge;
 
@@ -378,24 +377,6 @@ impl App {
         }
     }
 
-    /// Image handles for the file nodes that embed an *image*, resolved against
-    /// the vault root. Rebuilt on every document swap, since the handles are
-    /// keyed by node id.
-    pub(super) fn load_images(&self, nodes: &[CanvasNode]) -> HashMap<String, image::Handle> {
-        nodes
-            .iter()
-            .filter(|node| node.node_kind() == NodeKind::Image)
-            .filter_map(|node| {
-                let file = node.file.as_ref()?;
-                let handle = match self.held_images.get(file) {
-                    Some(held) => held.handle.clone(),
-                    None => image::Handle::from_path(self.base_path.as_path().join(file)),
-                };
-                Some((node.id.clone(), handle))
-            })
-            .collect()
-    }
-
     /// The body text of every file node that embeds a Markdown note, read from
     /// the vault and keyed by node id. A note that can't be read is absent, and
     /// the board falls back to drawing just its title.
@@ -493,13 +474,11 @@ impl App {
 
         // What to come back to: where the camera was, the board as it stood,
         // for the strip to draw, and what was computed from it.
-        let put_away = if self.scratch {
-            Task::none()
-        } else {
+        if !self.scratch {
             let outline = switcher::Outline::of(&self.nodes, &self.edges);
             self.visits.remember(self.canvas_path.clone(), (self.camera.offset, self.camera.zoom), outline);
-            self.put_away()
-        };
+            self.put_away();
+        }
         // Whatever's still being worked out for the board left is for it.
         self.board_epoch += 1;
         self.canvas_path = path;
@@ -545,7 +524,7 @@ impl App {
         self.config.remember_board(&self.canvas_path);
         self.persist_config();
 
-        Task::batch([put_away, self.bring_out()])
+        self.bring_out()
     }
 
     /// Takes in a change another program made to the board's file, merged
@@ -728,7 +707,7 @@ impl App {
         self.nodes = document.nodes;
         self.edges = document.edges;
         self.doc_extra = document.extra;
-        self.images = self.load_images(&self.nodes);
+        self.sync_images();
         self.notes = self.load_notes(&self.nodes);
         match editing {
             Some(Some(index)) => {
@@ -756,11 +735,14 @@ impl App {
     /// transient state that the old node indices keyed — for opening a
     /// different board.
     fn adopt_document(&mut self, document: CanvasDocument) {
-        self.images = self.load_images(&document.nodes);
         self.notes = self.load_notes(&document.nodes);
         self.nodes = document.nodes;
         self.edges = document.edges;
         self.doc_extra = document.extra;
+        // Another board's pictures: none of these levels are of it. A board
+        // kept warm gets its own back (`bring_out`).
+        self.images = super::images::Images::default();
+        self.sync_images();
 
         self.rasters.clear();
         self.spawning.clear();
@@ -1069,10 +1051,6 @@ mod tests {
             Vec::new(),
         );
         app.base_path = dir.clone();
-
-        let images = app.load_images(&app.nodes);
-        assert_eq!(images.len(), 1, "only the image is an image");
-        assert!(images.contains_key("img"));
 
         let notes = app.load_notes(&app.nodes);
         assert_eq!(notes.get("note").map(String::as_str), Some("the body"));

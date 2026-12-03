@@ -124,6 +124,7 @@ rasterizer) stays desktop-side.
 | `view` | everything drawn — board scene, menus, find bar, settings modal |
 | `history` | document undo/redo snapshots and the deletions that record them |
 | `raster` | text bitmaps and semantic-zoom clusters (both computed off-thread) |
+| `images` | image cards' pictures, decoded at the size they're shown at, within a memory budget |
 | `ai` / `ghosts` | streamed answers; Copilot-style suggestion cards (shelved — nothing offers them; `ghosts::OFFERED`) |
 | `canvas_file` | opening, autosaving, merging outside changes into the `.canvas` file; vault roots |
 | `picker` | the panel shell shared by the palette, vault browser and the pickers |
@@ -255,6 +256,42 @@ frame. That's why layers are asked for rather than given: a board without
 overlapping cards draws in one layer, exactly as before. Measured with the tour
 on 400 cards in release: no difference without overlaps, at most ~0.2 ms with a
 plane in use. Don't give every geometry a layer "to be safe".
+
+## Image cards
+
+**A picture is decoded at the size it's shown at** (`app::images`): the
+smallest halving of the file — full, ½, ¼ … — that still covers its card on
+screen, at the 2× density text bitmaps assume. Decoded whole, a phone photo
+was 49 MB on the GPU however small its card: sixteen fitted to a window held
+790 MB of it, the app 1.1 GB; at the ⅛ that covers them, 47 MB and 302 MB.
+Zoomed in on, a card is decoded again, sharper, up to full size, and draws the
+level it had until the new one is on the GPU — installed on `image::allocate`'s
+answer and never before, or it would blink empty. A level a step sharper than
+needed is kept, so a small zoom back out doesn't decode it again.
+
+- **Full size is iced's own path handle**, decoded on its worker and held only
+  on the GPU. A smaller level is decoded here, off the main thread, and held
+  twice — in its handle and on the GPU — which the budget counts. Both are
+  turned by the file's EXIF, the smaller by us as iced's loader turns the full
+  one, or a phone photo would turn as it reached full size.
+- **A card just off screen**, in `node_visible`'s margin, is decoded for a
+  quarter of its size: zoomed in on one photo, its neighbours were held at
+  full size, unseen. Further off, a card has nothing, and is decoded again
+  if it comes back.
+- **`config.image_memory_mb` (file-only, 512) bounds all of it.** Past it,
+  the cards smallest on screen step down first, so the one being looked at
+  is the last to soften. With levels it seldom binds: what's on screen comes
+  to the screen's own pixels a few times over, bar one huge picture zoomed
+  past the window.
+- **A level's handle is made from pixels, with an id of its own**, so what
+  rebuilds the cards keeps the levels of those unchanged (`sync_images`)
+  rather than making new handles that would be uploaded again: undo, a merge
+  from disk, a warm board brought back. A path handle's id is its path's
+  hash, which is what used to let them be rebuilt freely.
+
+A board of photos leaves malloc holding about 40 MB of freed decode buffers:
+a smaller level is averaged down from a full-size decode. Decoding a JPEG
+straight to a smaller size would avoid it; not done.
 
 ## First run
 
@@ -1017,8 +1054,9 @@ asked for exists. The tour waits the time out (`wait`) before its shot.
 
 **The last two boards left are kept warm** (`switcher::Warm`): their clusters
 and text bitmaps — moved out rather than freed, which took 10 ms off the
-switching frame — and their on-screen images, pinned on the GPU with
-`image::allocate`. Coming back to one whose file is unchanged recomputes
+switching frame — and their image cards' pictures, at the size they were
+shown at and still on the GPU (`images::Images`, moved whole). Coming back to
+one whose file is unchanged recomputes
 nothing; otherwise it's worked out afresh, its clusters synchronously when
 the view opens on them (as at launch) rather than drawing every card live
 until a background pass lands. A board's bitmaps are kept only up to
@@ -1036,8 +1074,9 @@ cards, bitmaps keyed by index on cards they weren't made from — and their
 upload off-frame, so installed at once they drew blank after every recluster
 and switch. The allocation is let go once installed — pinned, every title's
 texture would be held while zoomed in on the cards. The tour serves
-`image::allocate` through its headless renderer, and `shot` takes in an
-upload's answer between its two renders, as a window's redraw would.
+`image::allocate` through its headless renderer, and `shot` settles after its
+two renders, taking in an upload's answer whenever it lands — a moment after
+the frame that took it in, past a single poll — as a window's redraw would.
 
 ## Link routing
 
@@ -1394,7 +1433,7 @@ OS's own change events, not a `FileChanged` sent by hand. And under test the
 location is refused: a scene that copies would otherwise overwrite whatever the
 developer had copied. The tour fills it to play another app.
 
-Seven things it has to do that a runtime does for free, each learned from a
+Eight things it has to do that a runtime does for free, each learned from a
 shot that lied:
 
 - **Deliver a redraw to the tree that draws.** An iced 0.14 button keeps its
@@ -1421,6 +1460,11 @@ shot that lied:
 - **Not wait out a countdown.** `settle` waits on `App::transitioning` —
   `animating` less the ghosts' ten-second countdown, which run to its end
   removes the very cards a shot was settling to show.
+- **Wait for pictures.** An image card's picture is installed on its
+  upload's answer, which comes in a frame, and `settle` draws none: a shot
+  of a board just opened showed its photos as empty cards. `shot` draws
+  frames until none is on its way (`await_pictures`), as a window, redrawn
+  when an upload lands, would have shown them.
 
 ## Platform notes
 

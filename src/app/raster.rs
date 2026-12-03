@@ -375,8 +375,14 @@ impl App {
     /// but missing or whose captured zoom is too far from the current one.
     /// Old bitmaps keep drawing until replacements arrive, so nodes never
     /// go blank; never runs during a zoom gesture. One batch in flight at
-    /// a time.
+    /// a time. And asks for the image cards at the size they're drawn at
+    /// (`refresh_images`), which want the same moments.
     pub(super) fn refresh_snapshots(&mut self) -> Task<Message> {
+        let images = self.refresh_images();
+        Task::batch([images, self.refresh_text_bitmaps()])
+    }
+
+    fn refresh_text_bitmaps(&mut self) -> Task<Message> {
         // Live text mode draws straight from Markdown; no bitmaps to prepare.
         if !self.config.rasterize_text {
             return Task::none();

@@ -287,7 +287,7 @@ impl App {
         self.base_path = base;
         // Cloned once to release the borrow on `self` that the two loads hold.
         let nodes = self.nodes.clone();
-        self.images = self.load_images(&nodes);
+        self.sync_images();
         self.notes = self.load_notes(&nodes);
         self.cache.clear();
     }

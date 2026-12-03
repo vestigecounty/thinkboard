@@ -165,7 +165,7 @@ impl App {
                     ports
                 },
             ),
-            images: &self.images,
+            images: &self.images.handles,
             notes: &self.notes,
             clusters: &self.clusters.list,
             cluster_links: &self.clusters.links,

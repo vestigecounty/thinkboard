@@ -387,6 +387,19 @@ impl Tour {
         self.feed(vec![Event::Window(window::Event::RedrawRequested(Instant::now()))]);
     }
 
+    /// Draws frames until every image card's picture has landed. A level is
+    /// installed on its upload's answer, which comes in a frame, and `settle`
+    /// draws none: a window, asking for a redraw when an upload lands, would
+    /// have shown it by the time anyone looked.
+    fn await_pictures(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while self.app.images.busy() && Instant::now() < deadline {
+            let _ = self.render();
+            std::thread::sleep(Duration::from_millis(16));
+            self.settle();
+        }
+    }
+
     /// Saves the current frame as `NN-name.png`.
     ///
     /// Drawn twice. A bitmap over 2 MB — a large card's text — is uploaded by
@@ -397,13 +410,16 @@ impl Tour {
     /// replace its live text.
     fn shot(&mut self, name: &str) {
         self.settle();
+        self.await_pictures();
         self.redraw();
         let _ = self.render();
         std::thread::sleep(UPLOAD_GRACE);
         let _ = self.render();
-        if self.pump() {
-            self.draw();
-        }
+        // The answer can land a moment after the frame that took it in, past
+        // a single poll — and an image card's picture is installed only on
+        // its answer. A window takes it whenever it comes.
+        self.settle();
+        self.draw();
         let (size, rgba) = self.render();
         self.shots += 1;
         let path = self.out.join(format!("{:02}-{name}.png", self.shots));
@@ -2161,6 +2177,69 @@ fn card_kinds() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Pictures decoded at the size they're shown at: four large ones fitted to
+/// the window, each a few halvings down; one zoomed in on until it fills the
+/// window, decoded again at full size; and back out, small again. Each
+/// shot's notes say what each card holds. The rings are fine enough that a
+/// level too small for its card shows as mush.
+fn photos() {
+    let dir = std::env::temp_dir().join(format!("thinkboard-tour-photos-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a folder for the pictures");
+    let tints = [[230, 120, 90], [90, 170, 220], [140, 200, 120], [220, 190, 90]];
+    for (n, tint) in tints.iter().enumerate() {
+        let picture = ::image::RgbImage::from_fn(2400, 1600, |x, y| {
+            let ring = (((x as f32 - 1200.0).hypot(y as f32 - 800.0) / 6.0) as u32).is_multiple_of(2);
+            if ring { ::image::Rgb(*tint) } else { ::image::Rgb([20, 24, 30]) }
+        });
+        picture.save(dir.join(format!("photo-{n}.png"))).expect("a picture");
+    }
+    let document = |_: &ColorTheme| {
+        let card = |n: usize| CanvasNode {
+            kind: "file".to_owned(),
+            text: None,
+            file: Some(format!("photo-{n}.png")),
+            x: (n % 2) as f32 * 660.0,
+            y: (n / 2) as f32 * 460.0,
+            width: 600.0,
+            height: 400.0,
+            ..thinkboard_core::fixtures::node(&format!("photo-{n}"))
+        };
+        CanvasDocument { nodes: (0..4).map(card).collect(), edges: Vec::new(), extra: serde_json::Map::new() }
+    };
+    let mut tour = Tour::new("photos", launch(document, true, dir.clone()));
+    let levels = |tour: &Tour| {
+        let steps: Vec<String> = (0..4)
+            .map(|n| {
+                let id = format!("photo-{n}");
+                match tour.app.images.step_of(&id) {
+                    Some(step) => format!("{id} 1/{}", 1 << step),
+                    None => format!("{id} none"),
+                }
+            })
+            .collect();
+        format!("zoom {:.2}: {}", tour.app.camera.zoom, steps.join(", "))
+    };
+    tour.send(Message::FitBoard);
+    tour.settle();
+    tour.shot("fitted");
+    tour.note(&levels(&tour));
+    // Zoomed in until the first fills the window, its neighbours off it.
+    let middle = Point::new(tour.viewport.width / 2.0, tour.viewport.height / 2.0);
+    tour.send(Message::Pan { delta: middle - tour.node_center(0), track: false });
+    tour.send(Message::EndPan);
+    let factor = 1300.0 / 600.0 / tour.app.camera.zoom;
+    tour.send(Message::ZoomBy { factor, cursor: middle });
+    tour.settle();
+    tour.shot("filling-the-window");
+    tour.note(&levels(&tour));
+    tour.send(Message::FitBoard);
+    tour.settle();
+    tour.shot("back-out");
+    tour.note(&levels(&tour));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Tidying a board: a messy tree laid out with one command, a card dragged
 /// with snap to grid on, and one resized by its corner.
 /// Auto-layout of a trip whose last day has no plans yet: that day stays
@@ -3716,11 +3795,10 @@ fn canvas() {
             "plop" => {
                 let node = file.nodes.iter().find(|node| node.id == rest).unwrap_or_else(|| panic!("no card {rest:?} in the file")).clone();
                 let app = &mut tour.app;
-                let images = app.load_images(std::slice::from_ref(&node));
                 let notes = app.load_notes(std::slice::from_ref(&node));
-                app.images.extend(images);
                 app.notes.extend(notes);
                 app.nodes.push(node);
+                app.sync_images();
                 app.spawning.insert(app.nodes.len() - 1, Instant::now());
                 let here: std::collections::HashSet<&str> = app.nodes.iter().map(|node| node.id.as_str()).collect();
                 let links: Vec<CanvasEdge> = file
@@ -3731,6 +3809,10 @@ fn canvas() {
                     .collect();
                 app.edges.extend(links);
                 app.cache.clear();
+                // A picture, decoded at the size it's shown at, as a paste's is.
+                if let Some(stream) = task::into_stream(tour.app.refresh_snapshots()) {
+                    tour.tasks.push(stream);
+                }
                 rec.frame(&mut tour);
             }
             "answer" => {
@@ -4423,6 +4505,7 @@ const SCENES: &[(&str, fn())] = &[
     ("overlay", overlay),
     ("themes", themes),
     ("card_kinds", card_kinds),
+    ("photos", photos),
     ("arranging", arranging),
     ("laying_out_a_trip", laying_out_a_trip),
     ("laying_out_a_group", laying_out_a_group),

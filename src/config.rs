@@ -228,6 +228,11 @@ pub struct Config {
     /// `auto`, `off`, or `2x`, `4x`, `8x`, `16x`. Read at launch. Only in this
     /// file (`settings::FILE_ONLY`).
     pub antialiasing: String,
+    /// How much memory the image cards on screen may take, in MB, each
+    /// decoded at the size it's shown at (`app::images`). Past it, the ones
+    /// smallest on screen are decoded smaller first. Only in this file
+    /// (`settings::FILE_ONLY`).
+    pub image_memory_mb: u32,
     /// When true, dragging/resizing a node snaps it to a world-space grid.
     /// Toggled from the canvas context menu; persisted here.
     pub snap_to_grid: bool,
@@ -336,6 +341,7 @@ impl Default for Config {
             link_style: LinkStyle::default().as_str().to_owned(),
             arrow_tip: ArrowTip::default().as_str().to_owned(),
             antialiasing: "auto".to_owned(),
+            image_memory_mb: 512,
             link_opacity: 0.75,
             pan_on_fractional_scroll: true,
             snap_to_grid: false,
@@ -748,6 +754,8 @@ impl Config {
         self.snap_grid_size = self.snap_grid_size.clamp(2.0, 500.0);
         // A floor, as for coloured cards, so a link can't be hidden by accident.
         self.link_opacity = self.link_opacity.clamp(0.1, 1.0);
+        // Enough for a photo on screen at a size worth looking at.
+        self.image_memory_mb = self.image_memory_mb.max(32);
         if self.auto_layout_direction != "LR" && self.auto_layout_direction != "TD" {
             self.auto_layout_direction = "LR".to_owned();
         }
