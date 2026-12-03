@@ -625,10 +625,12 @@ pub fn measure(
 
 /// Like [`measure`], but for the *source* as the live editor styles it: the
 /// inner content of bold/italic/code spans is shaped with the matching weight/
-/// slant/family (see [`md_edit::emphasis_spans`]). Plain [`measure`] shapes
-/// everything in the base weight, so bold content — which is wider — can wrap to
-/// more lines than it predicts, leaving the fixed-height editor a line short.
-/// Falls back to the same result as [`measure`] for text with no emphasis.
+/// slant/family (see [`md_edit::emphasis_spans`]), and all of it in the theme's
+/// weights and features, as the editor asks for them. Plain [`measure`] shapes
+/// everything at 400, so bold content — which is wider — can wrap to more
+/// lines than it predicts, leaving the fixed-height editor a line short.
+/// Falls back to the same result as [`measure`] for text with no emphasis in
+/// a theme whose regular is 400.
 pub fn measure_source(
     text: &str,
     wrap_width: f32,
@@ -657,6 +659,10 @@ pub fn measure_source(
     // (`text::set_font_features`), so code is measured with the prose set
     // too: what the editor does, not what the read view does.
     let features = theme.font_features;
+    // And the weights it asks for: the theme's, as iced can name them
+    // (`md_edit::Palette`). Code is in the body weight, as the read view has it.
+    let normal = Weight(crate::theme::live_weight(theme.weight_normal));
+    let bold = Weight(crate::theme::live_weight(theme.weight_bold));
 
     with_raster(|raster| {
         let font_system = &mut raster.font_system;
@@ -664,7 +670,7 @@ pub fn measure_source(
         buffer.set_size(font_system, Some(wrap_width * scale), None);
         buffer.set_wrap(font_system, Wrap::WordOrGlyph);
 
-        let base = with_features(Attrs::new().family(text_family), features);
+        let base = with_features(Attrs::new().family(text_family), features).weight(normal);
         buffer.lines.clear();
         let mut spans = Vec::new();
         for line in text.split('\n') {
@@ -673,7 +679,7 @@ pub fn measure_source(
             md_edit::emphasis_spans(line, &mut spans);
             for (range, emphasis) in &spans {
                 let attrs = match emphasis {
-                    md_edit::Emphasis::Bold => base.clone().weight(Weight::BOLD),
+                    md_edit::Emphasis::Bold => base.clone().weight(bold),
                     md_edit::Emphasis::Italic => base.clone().style(Style::Italic),
                     md_edit::Emphasis::Mono => base.clone().family(mono_family),
                 };
@@ -1840,6 +1846,21 @@ mod measure_tests {
                 "edit box height {edit_h} must match the rendered card {read_h} at wrap {card_wrap}",
             );
         }
+    }
+
+    #[test]
+    fn editing_and_reading_measure_alike_in_a_theme_whose_regular_isnt_400() {
+        // Primary's regular is a 500. The editor drew it at 400 and was
+        // measured at 400, so a card's text thinned and narrowed as an edit
+        // began and came back as it ended. The built-in face is registered at
+        // 500 (`VARIABLE_WEIGHTS`), so the two weights differ here. Text no
+        // other test measures: `measure_markdown`'s cache isn't keyed by weight.
+        warm_up();
+        let theme = Theme { weight_normal: 500, weight_bold: 800, ..Theme::default() };
+        let text = "Medium weight, measured in the editor and on the card alike";
+        let editing = measure_source_card(text, 100_000.0, 17.0, &theme).0;
+        let reading = measure_markdown(text, 100_000.0, 17.0, &theme).0;
+        assert!((editing - reading).abs() < 0.5, "editing {editing:.1} against reading {reading:.1}");
     }
 
     #[test]

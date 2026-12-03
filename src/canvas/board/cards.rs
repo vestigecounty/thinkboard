@@ -559,7 +559,11 @@ impl Board<'_> {
                 ),
                 color: Color { a: 0.85 * alpha, ..accent },
                 size: size.into(),
-                font: self.theme.ui_font(),
+                // In the theme's body weight, which is what the editor renames
+                // it in (`md_edit::Palette`): at iced's default 400 it changed
+                // weight as an edit began, and a family with no 400 drew it in
+                // the system face.
+                font: iced::Font { weight: crate::theme::iced_weight(self.theme.weight_normal), ..self.theme.ui_font() },
                 ..canvas::Text::default()
             });
         }

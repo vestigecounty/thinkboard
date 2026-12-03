@@ -18,8 +18,9 @@ use iced::font::{Family, Stretch, Style as FontStyle, Weight};
 
 use crate::theme::Theme as ColorTheme;
 
-/// Resolved colors + font families the highlighter styles with; carried as the
-/// editor's highlighter settings (so it re-highlights if the theme changes).
+/// Resolved colors, font families and weights the highlighter styles with;
+/// carried as the editor's highlighter settings (so it re-highlights if the
+/// theme changes).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Palette {
     marker: iced::Color,
@@ -30,6 +31,12 @@ pub struct Palette {
     heading: [iced::Color; 6],
     font_text: Option<&'static str>,
     font_mono: Option<&'static str>,
+    /// The theme's body and bold weights, as the read view draws them. Named
+    /// `Normal` and `Bold` instead, the editor drew Primary's 500 at 400, so
+    /// the text thinned and narrowed as an edit began; and a family with no
+    /// 400 — Futura's regular is a 500 — was edited in the system face.
+    weight_normal: Weight,
+    weight_bold: Weight,
 }
 
 impl Palette {
@@ -44,12 +51,14 @@ impl Palette {
             heading: theme.headings,
             font_text: theme.font_text,
             font_mono: theme.font_mono,
+            weight_normal: crate::theme::iced_weight(theme.weight_normal),
+            weight_bold: crate::theme::iced_weight(theme.weight_bold),
         }
     }
 
     /// The editor's base font (unstyled text), matching read-mode's body font.
     pub fn base_font(&self) -> Font {
-        text_font(self.font_text, Weight::Normal, FontStyle::Normal)
+        text_font(self.font_text, self.weight_normal, FontStyle::Normal)
     }
 }
 
@@ -95,22 +104,22 @@ impl MdHighlighter {
         let font = |w, s| Some(text_font(palette.font_text, w, s));
         let mono = Some(Font {
             family: palette.font_mono.map(Family::Name).unwrap_or(Family::Monospace),
-            weight: Weight::Normal,
+            weight: palette.weight_normal,
             stretch: Stretch::Normal,
             style: FontStyle::Normal,
         });
         let color = |c| Some(c);
         let heading = std::array::from_fn(|i| Style {
             color: color(palette.heading[i]),
-            font: font(Weight::Bold, FontStyle::Normal),
+            font: font(palette.weight_bold, FontStyle::Normal),
         });
         MdHighlighter {
             line: 0,
             marker: Style { color: color(palette.marker), font: None },
-            bold: Style { color: color(palette.bold), font: font(Weight::Bold, FontStyle::Normal) },
+            bold: Style { color: color(palette.bold), font: font(palette.weight_bold, FontStyle::Normal) },
             italic: Style {
                 color: color(palette.italic),
-                font: font(Weight::Normal, FontStyle::Italic),
+                font: font(palette.weight_normal, FontStyle::Italic),
             },
             code: Style { color: color(palette.code), font: mono },
             link: Style { color: color(palette.link), font: None },
@@ -364,6 +373,20 @@ mod tests {
     fn ranges(line: &str) -> Vec<Range<usize>> {
         let mut h = MdHighlighter::build(Palette::from_theme(&ColorTheme::default()));
         h.highlight_line(line).map(|(r, _)| r).collect()
+    }
+
+    #[test]
+    fn the_editor_writes_in_the_themes_weights() {
+        // As the read view draws them: Primary's 500 and 800, not 400 and 700.
+        let theme = ColorTheme { weight_normal: 500, weight_bold: 800, ..ColorTheme::default() };
+        let palette = Palette::from_theme(&theme);
+        assert_eq!(palette.base_font().weight, Weight::Medium);
+        let h = MdHighlighter::build(palette);
+        let weight = |style: &Style| style.font.map(|font| font.weight);
+        assert_eq!(weight(&h.bold), Some(Weight::ExtraBold));
+        assert_eq!(weight(&h.heading[0]), Some(Weight::ExtraBold));
+        assert_eq!(weight(&h.italic), Some(Weight::Medium));
+        assert_eq!(weight(&h.code), Some(Weight::Medium));
     }
 
     #[test]

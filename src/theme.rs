@@ -446,6 +446,25 @@ pub fn iced_weight(weight: u16) -> iced::font::Weight {
     }
 }
 
+/// The weight the live text path actually asks the shaper for: `weight` as
+/// [`iced_weight`] names it, back in numbers. The same as `weight` for any of
+/// the nine; not for a family's own odd one (Skia reports 5), which the
+/// editor can only round. For measuring what the editor will draw.
+pub fn live_weight(weight: u16) -> u16 {
+    use iced::font::Weight;
+    match iced_weight(weight) {
+        Weight::Thin => 100,
+        Weight::ExtraLight => 200,
+        Weight::Light => 300,
+        Weight::Normal => 400,
+        Weight::Medium => 500,
+        Weight::Semibold => 600,
+        Weight::Bold => 700,
+        Weight::ExtraBold => 800,
+        Weight::Black => 900,
+    }
+}
+
 /// Snaps a font weight to the nearest standard 100 in `[100, 900]`.
 fn snap_weight(w: u16) -> u16 {
     (((u32::from(w) + 50) / 100) * 100).clamp(100, 900) as u16

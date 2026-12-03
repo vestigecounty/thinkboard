@@ -532,7 +532,12 @@ Skia reports 5. So `use_font` also snaps `weight_normal`/`weight_bold` to what
 the family ships (`text_raster::family_weights`), and the picker's rows ask iced
 for the same weight. Without that, choosing one of those silently renders the
 board in the system font. It's the same failure `synth_weight_faces` exists to
-prevent for a theme's embedded fonts.
+prevent for a theme's embedded fonts. The editor asks for those weights too
+(`md_edit::Palette`), as does a frame's caption, which it renames: at 400 they
+changed weight as an edit began, and a family with no 400 was edited in the
+system face. `measure_source` asks for what the editor asks for, through
+`theme::live_weight` — iced names nine weights, so a family's odd one is rounded
+there, and measured rounded.
 
 The platform's own faces need the same help. SF Pro and SF Mono are variable
 fonts registered once at their default weight (SF Mono's is 295), so
@@ -563,7 +568,12 @@ bitmap and the live text would disagree on the same card:
 
 - ours, in `text_raster`'s `base_attrs`/`span_attrs`, and in `measure`, which
   the search-hit boxes are laid out with (measure the hit under different
-  letterforms and the highlight lands beside the word);
+  letterforms and the highlight lands beside the word), and in
+  `measure_source`, which sizes the editor and its card — with the prose set
+  on every run, code included, since that's what iced's editor shapes with.
+  Measured without them, Primary's Inter, 2% wider with its alternates, wrapped
+  a line's last word inside an editor box a few pixels too narrow for it, and
+  the card, measured at one line, never grew for the second;
 - iced's, via the vendored `text::set_font_features`. Every path that changes
   the theme goes through `App::install_theme`, which is the only place that
   global is written after startup.
