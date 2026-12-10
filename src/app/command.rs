@@ -68,6 +68,8 @@ pub(crate) enum CommandId {
     PasteAsText,
     DeleteSelected,
     AddNode,
+    /// The vault's notes to pick one from, as a note card.
+    AddNoteFromVault,
     AskAi,
     Distribute,
     GroupSelection,
@@ -128,6 +130,8 @@ impl CommandId {
             // Nothing to browse until a vault has been picked — "Open vault…"
             // sits right above it.
             CommandId::SwitchCanvas if !app.has_vault() => Some("Open a vault first"),
+            // The board's own vault; the welcome board has none of its own.
+            CommandId::AddNoteFromVault if app.notes_vault().is_none() => Some("Open a vault first"),
             CommandId::Setting(field) | CommandId::Choice(field, _) => settings_unavailable(app, field),
             _ => None,
         }
@@ -290,6 +294,7 @@ static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd(SelectChain, "Select chain", "upstream ancestors leading", None, Selection),
         cmd(DeleteSelected, "Delete selection", "remove", Keys::bare(Key::Delete), Selection),
         cmd(AddNode, "Add card", "new note node", None, Board),
+        cmd(AddNoteFromVault, "Add note from vault…", "note file markdown md obsidian embed insert existing", None, Board),
         cmd(FitBoard, "Fit board to view", "zoom all overview everything", Keys::command("0"), Board),
         cmd(SwitchCanvas, "Switch board…", "vault browse canvas open recent switch", Keys::command("O"), Board),
         cmd(NewBoard, "New board", "create file", None, Board),

@@ -184,6 +184,7 @@ impl App {
             modal: self.settings_overlay
                 || self.command_palette.is_some()
                 || self.vault_browser.is_some()
+                || self.note_picker.state.is_some()
                 || self.theme_picker.is_some()
                 || self.font_picker.is_some()
                 || self.model_picker.is_some()
@@ -294,6 +295,9 @@ impl App {
         }
         if let Some(browser) = &self.vault_browser {
             layers = layers.push(self.vault_browser_view(browser));
+        }
+        if let Some(picker) = &self.note_picker.state {
+            layers = layers.push(self.note_picker_view(picker));
         }
         if let Some(picker) = self.model_picker.as_ref().filter(|picker| !picker.over_settings) {
             layers = layers.push(self.model_picker_view(picker));

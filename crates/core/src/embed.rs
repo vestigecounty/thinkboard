@@ -14,6 +14,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
 
@@ -36,6 +37,9 @@ pub struct NoteIndex {
     notes: Vec<String>,
     /// The same, lowercased: Obsidian finds a link whatever its case.
     folded: Vec<String>,
+    /// When each was last changed, where the filesystem says: what "Add note
+    /// from vault…" lists them by before anything's typed.
+    modified: Vec<Option<SystemTime>>,
     truncated: bool,
 }
 
@@ -44,24 +48,29 @@ impl NoteIndex {
     /// (`vault::walk`): dot-folders, symlinked folders, anything too deep.
     pub fn scan(root: &Path) -> Self {
         let mut notes = Vec::new();
-        let truncated = crate::vault::walk(root, is_note_file, |_, relative| {
+        let truncated = crate::vault::walk(root, is_note_file, |entry, relative| {
             if notes.len() >= MAX_NOTES {
                 return false;
             }
-            notes.push(relative);
+            notes.push((relative, entry.metadata().ok().and_then(|meta| meta.modified().ok())));
             true
         });
-        Self { truncated, ..Self::from_paths(notes) }
+        Self { truncated, ..Self::from_entries(notes) }
     }
 
     /// An index of these vault-relative paths, for a caller that knows them.
     pub fn from_paths(notes: impl IntoIterator<Item = String>) -> Self {
-        let mut notes: Vec<String> = notes.into_iter().collect();
+        Self::from_entries(notes.into_iter().map(|note| (note, None)))
+    }
+
+    fn from_entries(entries: impl IntoIterator<Item = (String, Option<SystemTime>)>) -> Self {
+        let mut entries: Vec<(String, Option<SystemTime>)> = entries.into_iter().collect();
         // Sorted, so which of two equally near notes wins doesn't depend on
         // the order a directory listing happened to come in.
-        notes.sort();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let (notes, modified): (Vec<String>, Vec<Option<SystemTime>>) = entries.into_iter().unzip();
         let folded = notes.iter().map(|note| note.to_lowercase()).collect();
-        Self { notes, folded, truncated: false }
+        Self { notes, folded, modified, truncated: false }
     }
 
     pub fn len(&self) -> usize {
@@ -70,6 +79,30 @@ impl NoteIndex {
 
     pub fn is_empty(&self) -> bool {
         self.notes.is_empty()
+    }
+
+    /// Note `index`'s vault-relative path.
+    pub fn path(&self, index: usize) -> &str {
+        &self.notes[index]
+    }
+
+    /// The folders above note `index`, `""` at the root.
+    pub fn folder(&self, index: usize) -> &str {
+        folder(&self.notes[index])
+    }
+
+    /// The notes matching `query`, best first: by name, then by the
+    /// vault-relative path at a penalty, as the vault browser ranks boards.
+    /// With nothing typed, the most recently changed first — today's daily
+    /// note, or the one just written in.
+    pub fn rank(&self, query: &str) -> Vec<usize> {
+        if query.trim().is_empty() {
+            let mut all: Vec<usize> = (0..self.notes.len()).collect();
+            // Newest first; the path breaks a tie, as the walk sorted them.
+            all.sort_by_key(|&index| std::cmp::Reverse(self.modified[index].unwrap_or(SystemTime::UNIX_EPOCH)));
+            return all;
+        }
+        crate::fuzzy::rank(&self.notes, |note| crate::fuzzy::score_alias(query, note_name(note), Some(note)))
     }
 
     /// The walk stopped at [`MAX_NOTES`], so a note not found may be there.
@@ -419,6 +452,22 @@ mod tests {
 
     fn index(paths: &[&str]) -> NoteIndex {
         NoteIndex::from_paths(paths.iter().map(|path| (*path).to_owned()))
+    }
+
+    #[test]
+    fn notes_rank_by_name_then_path_and_newest_first_with_nothing_typed() {
+        let at = |seconds: u64| Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds));
+        let vault = NoteIndex::from_entries([
+            ("Daily/2026-12-09.md".to_owned(), at(100)),
+            ("Daily/2026-12-10.md".to_owned(), at(300)),
+            ("Trips/Lisbon plans.md".to_owned(), at(200)),
+            ("Lisbon/Packing.md".to_owned(), None),
+        ]);
+        let paths = |ranked: Vec<usize>| ranked.into_iter().map(|i| vault.path(i).to_owned()).collect::<Vec<_>>();
+        assert_eq!(paths(vault.rank("")), ["Daily/2026-12-10.md", "Trips/Lisbon plans.md", "Daily/2026-12-09.md", "Lisbon/Packing.md"]);
+        // A name beats a folder of that name.
+        assert_eq!(paths(vault.rank("lisbon")), ["Trips/Lisbon plans.md", "Lisbon/Packing.md"]);
+        assert_eq!(vault.folder(0), "Daily");
     }
 
     #[test]

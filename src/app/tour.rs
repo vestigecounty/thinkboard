@@ -2248,6 +2248,19 @@ fn embeds() {
     tour.send(Message::NotesChanged);
     tour.settle_until(|app| app.embeds.notes.lookup("2026-12-11").flatten().is_some());
     tour.shot("made");
+
+    // A note from the vault, by the palette: its notes newest first, then
+    // the one typed for, put on the board as a note card.
+    tour.chord(Modifiers::COMMAND, "k");
+    tour.type_text("add note");
+    tour.named(key::Named::Enter);
+    tour.settle_until(|app| app.note_picker_notes().is_some());
+    tour.shot("note-picker");
+    tour.type_text("plans");
+    tour.shot("note-picker-searched");
+    tour.named(key::Named::Enter);
+    tour.settle_until(|app| app.nodes.iter().any(|n| n.file.as_deref() == Some("Plans.md")));
+    tour.shot("note-added");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

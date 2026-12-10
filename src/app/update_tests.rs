@@ -3930,6 +3930,8 @@ fn vault_app(name: &str, nodes: Vec<CanvasNode>, notes: &[(&str, &str)]) -> (App
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, text).unwrap();
     }
+    // Read from the vault, as a board opened in it reads them.
+    app.notes = app.load_notes(&app.nodes);
     (app, vault)
 }
 
@@ -4178,6 +4180,114 @@ fn a_note_being_edited_is_saved_once_typing_pauses() {
     assert!(!app.note_unsaved());
     assert!(app.editing.is_some(), "still editing");
     let _ = std::fs::remove_dir_all(&vault);
+}
+
+/// A note card of `note` at `Notes.md`, `height` tall, in a vault of its own.
+fn note_card_app(name: &str, note: &str, height: f32) -> (App, PathBuf) {
+    let card = CanvasNode { kind: "file".to_owned(), text: None, file: Some("Notes.md".to_owned()), width: 300.0, height, ..thinkboard_core::fixtures::node("notes") };
+    vault_app(name, vec![card], &[("Notes.md", note)])
+}
+
+fn numbered_lines(count: usize) -> String {
+    (1..=count).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n\n")
+}
+
+#[test]
+fn a_note_card_longer_than_its_card_scrolls_to_its_end_and_no_further() {
+    let (mut app, vault) = note_card_app("note-card-scroll", &numbered_lines(30), 200.0);
+    let node = app.nodes[0].clone();
+    assert!(board::scrolls(&app.config, &app.theme, app.laid_text(&node), &node));
+    send(&mut app, Message::ScrollNodeBy { id: "notes".to_owned(), by: 300.0 });
+    let offset = |app: &App| board::scroll_offset(&app.config, &app.theme, app.laid_text(&app.nodes[0]), &app.node_scroll, &app.nodes[0]);
+    assert_eq!(offset(&app), 300.0);
+    // Its end: the note's thirty lines, less what the card shows.
+    send(&mut app, Message::ScrollNodeBy { id: "notes".to_owned(), by: 10_000.0 });
+    let end = offset(&app);
+    assert!(end > 500.0 && end < 10_000.0, "stops at its end: {end}");
+    send(&mut app, Message::ScrollNodeBy { id: "notes".to_owned(), by: 1.0 });
+    assert_eq!(offset(&app), end, "and no further");
+    // One that fits doesn't scroll.
+    let (app, short) = note_card_app("note-card-fits", "one line", 200.0);
+    let node = &app.nodes[0];
+    assert!(!board::scrolls(&app.config, &app.theme, app.laid_text(node), node));
+    let _ = std::fs::remove_dir_all(&vault);
+    let _ = std::fs::remove_dir_all(&short);
+}
+
+#[test]
+fn a_double_click_in_a_scrolled_note_card_puts_the_caret_on_the_line_clicked() {
+    let note = numbered_lines(30);
+    let (mut app, vault) = note_card_app("note-card-caret", &note, 200.0);
+    // Scrolled to "line 20", and where it's then drawn: below the header,
+    // less the scroll.
+    let node = app.nodes[0].clone();
+    let wrap = text_raster::card_text_wrap(node.width);
+    let (x, y) = text_raster::with_markdown_layout(app.laid_text(&node), node.width, 0.0, wrap, FONT_SIZE, app.theme, app.config.center_card_text, |runs| {
+        let run = runs.iter().find(|run| run.text == "line 20").expect("drawn");
+        (run.x + run.width / 2.0, run.y + run.size / 2.0)
+    });
+    let scroll = y - 60.0;
+    send(&mut app, Message::ScrollNodeBy { id: "notes".to_owned(), by: scroll });
+    let at = Point::new(node.x + x, node.y + board::note_body_offset(&node, Some(&note), 1.0) - scroll + y);
+    assert!(arrange::node_world_rect(&node).contains(at), "on the card, scrolled to");
+    send(&mut app, Message::StartEditing { index: 0, at: Some(at) });
+    let editing = app.editing.as_ref().expect("editing the note");
+    assert_eq!(editing.target, edit::EditTarget::Note { embed: None });
+    let line = editing.content.cursor().position.line;
+    assert_eq!(editing.content.line(line).map(|l| l.text.into_owned()).as_deref(), Some("line 20"));
+    let _ = std::fs::remove_dir_all(&vault);
+}
+
+#[test]
+fn a_note_added_from_the_vault_is_a_note_card_in_view_selected_and_undoable() {
+    let notes = [("Trips/Lisbon plans.md", "tram"), ("Daily/2026-12-10.md", DAY), ("Packing.md", "- passport")];
+    let (mut app, vault) = vault_app("add-note", Vec::new(), &notes);
+    // Today's note, the one written last.
+    let now = std::time::SystemTime::now();
+    for (offset, (note, _)) in notes.iter().enumerate() {
+        let file = std::fs::File::options().write(true).open(vault.join(note)).unwrap();
+        let back = if note.starts_with("Daily") { 0 } else { 60 * (offset as u64 + 1) };
+        file.set_modified(now - Duration::from_secs(back)).unwrap();
+    }
+    assert!(command::CommandId::AddNoteFromVault.is_enabled(&app));
+    let opening = app.command_message(command::CommandId::AddNoteFromVault).expect("a message");
+    let task = app.update(opening);
+    for message in finish(task) {
+        send(&mut app, message);
+    }
+    assert!(app.note_picker.state.is_some(), "the picker is open");
+    let listed = |app: &App, query: &str| -> Vec<String> {
+        let (_, notes) = app.note_picker_notes().expect("walked");
+        app.note_matches(query).into_iter().map(|index| notes.path(index).to_owned()).collect()
+    };
+    // Nothing typed: newest first.
+    assert_eq!(listed(&app, "")[0], "Daily/2026-12-10.md");
+    send(&mut app, Message::PanelInput(picker::Panel::Notes, "lisb".to_owned()));
+    assert_eq!(listed(&app, "lisb"), ["Trips/Lisbon plans.md"]);
+
+    send(&mut app, Message::AddSelectedNote);
+    assert!(app.note_picker.state.is_none(), "the picker closes");
+    assert_eq!(app.nodes.len(), 1);
+    let card = &app.nodes[0];
+    assert_eq!((card.node_kind(), card.file.as_deref()), (NodeKind::Note, Some("Trips/Lisbon plans.md")));
+    assert_eq!(app.notes.get(&card.id).map(String::as_str), Some("tram"));
+    assert_eq!(app.selected, vec![0]);
+    let center = app.camera.to_world(Point::ORIGIN + app.camera.center());
+    let rect = arrange::node_world_rect(card);
+    assert!(rect.expand(400.0).contains(center), "near the middle of the view: {rect:?} {center:?}");
+
+    send(&mut app, Message::Undo);
+    assert!(app.nodes.is_empty(), "one undo step takes it back");
+    let _ = std::fs::remove_dir_all(&vault);
+}
+
+#[test]
+fn adding_a_note_from_the_vault_needs_a_vault() {
+    let app = app_with(Vec::new(), Vec::new());
+    assert_eq!(command::CommandId::AddNoteFromVault.unavailable(&app), Some("Open a vault first"));
+    // On the welcome board, the configured one.
+    let app = app_with_vault(&["Inbox.canvas"]);
+    assert!(command::CommandId::AddNoteFromVault.is_enabled(&app));
 }
 
 // --- Copying cards out ---

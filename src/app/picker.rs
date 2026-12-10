@@ -88,6 +88,7 @@ pub(crate) enum Panel {
     Font,
     Model,
     Provider,
+    Notes,
 }
 
 impl Panel {
@@ -127,6 +128,7 @@ impl Panel {
             Panel::Font => ids!("font"),
             Panel::Model => ids!("model"),
             Panel::Provider => ids!("provider"),
+            Panel::Notes => ids!("notes"),
         }
     }
 }

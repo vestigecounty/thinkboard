@@ -350,8 +350,11 @@ impl App {
 
     /// What card `node`'s text is laid out from, as the board has it
     /// (`Board::laid_text`): its own, with what its embeds read as, and room
-    /// for one being edited in it.
+    /// for one being edited in it. A note card's is its note.
     pub(super) fn laid_text<'t>(&'t self, node: &'t crate::model::CanvasNode) -> CardText<'t> {
+        if node.node_kind() == crate::model::NodeKind::Note {
+            return CardText::new(self.notes.get(&node.id).map_or("", String::as_str), &self.embeds.notes);
+        }
         let hole = self
             .hole()
             .filter(|(index, ..)| self.nodes.get(*index).is_some_and(|edited| edited.id == node.id))

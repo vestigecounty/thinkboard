@@ -68,6 +68,7 @@ mod font_picker;
 mod model_picker;
 mod provider_picker;
 mod navigate;
+mod note_picker;
 mod theme_picker;
 mod theme_store;
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
@@ -449,6 +450,14 @@ pub(crate) enum Message {
     /// Vault browser (Cmd/Ctrl+O when a vault is set): the same panel over the
     /// vault's canvases.
     OpenVaultBrowser,
+    /// "Add note from vault…": the vault's notes to pick one from.
+    OpenNotePicker,
+    /// A walk of the vault for the note picker landed: the vault's notes.
+    NotesWalked(PathBuf, std::sync::Arc<thinkboard_core::embed::NoteIndex>),
+    /// Put the note highlighted in the note picker on the board (Enter).
+    AddSelectedNote,
+    /// Put the note at this path on the board as a note card.
+    AddVaultNote(PathBuf),
     /// A background vault walk finished: its canvases, and whether it stopped
     /// early at the entry cap.
     VaultScanned(Vec<thinkboard_core::vault::CanvasEntry>, bool),
@@ -712,6 +721,8 @@ struct App {
     /// The vault browser (Cmd/Ctrl+O), when open. Shares the palette's shell
     /// and is mutually exclusive with it.
     vault_browser: Option<picker::State>,
+    /// "Add note from vault…", and the vault's notes it lists.
+    note_picker: note_picker::NotePicker,
     /// The theme picker, when open. Also shares the shell, and previews the
     /// highlighted theme on the board beneath it.
     theme_picker: Option<theme_picker::ThemePicker>,
@@ -1018,6 +1029,7 @@ impl App {
             command_palette: None,
             recent_commands: Vec::new(),
             vault_browser: None,
+            note_picker: note_picker::NotePicker::default(),
             theme_picker: None,
             font_picker: None,
             provider_picker: None,
@@ -1526,6 +1538,10 @@ impl App {
 
             Message::SwitchCanvas => return self.switch_canvas(),
             Message::OpenVaultBrowser => return self.open_vault_browser(),
+            Message::OpenNotePicker => return self.open_note_picker(),
+            Message::NotesWalked(root, notes) => return self.notes_walked(root, notes),
+            Message::AddSelectedNote => return self.add_selected_note(),
+            Message::AddVaultNote(path) => return self.add_vault_note(path),
             Message::VaultScanned(entries, truncated) => return self.vault_scanned(entries, truncated),
             Message::OpenListedBoard(path) => return self.open_listed_board(path),
             Message::OpenSelectedCanvas => return self.open_selected_canvas(),
@@ -1795,6 +1811,7 @@ impl App {
             Panel::Font => self.font_picker.as_mut().map(|p| &mut p.state),
             Panel::Model => self.model_picker.as_mut().map(|p| &mut p.state),
             Panel::Provider => self.provider_picker.as_mut().map(|p| &mut p.state),
+            Panel::Notes => self.note_picker.state.as_mut(),
         }
     }
 
@@ -1817,6 +1834,7 @@ impl App {
             Panel::Provider => {
                 self.provider_listing(&query(self.provider_picker.as_ref().map(|p| &p.state))).0.len()
             }
+            Panel::Notes => self.note_matches(&query(self.note_picker.state.as_ref())).len(),
         }
     }
 
@@ -1847,7 +1865,7 @@ impl App {
         match panel {
             Panel::Theme => self.preview_highlighted(),
             Panel::Font => self.preview_highlighted_font(),
-            Panel::Command | Panel::Vault | Panel::Model | Panel::Provider => Task::none(),
+            Panel::Command | Panel::Vault | Panel::Model | Panel::Provider | Panel::Notes => Task::none(),
         }
     }
 
@@ -1859,6 +1877,7 @@ impl App {
             Panel::Vault => self.vault_browser = None,
             Panel::Model => self.model_picker = None,
             Panel::Provider => self.provider_picker = None,
+            Panel::Notes => self.note_picker.state = None,
             // These two preview as you scroll them, so dismissing has to undo
             // that rather than just drop the panel.
             Panel::Theme => return self.cancel_theme_picker(),
@@ -1919,6 +1938,7 @@ impl App {
         self.context_menu = None;
         self.command_palette = None;
         self.vault_browser = None;
+        self.note_picker.state = None;
         self.model_picker = None;
         self.provider_picker = None;
         Task::batch([self.cancel_theme_picker(), self.cancel_font_picker()])
@@ -2462,6 +2482,7 @@ impl App {
             CommandId::PasteAsText => Message::PasteAsText { world: center },
             CommandId::DeleteSelected => Message::DeleteSelected,
             CommandId::AddNode => Message::CreateNode { world: center },
+            CommandId::AddNoteFromVault => Message::OpenNotePicker,
             CommandId::AskAi => Message::AskAi,
             CommandId::Distribute => Message::AutoLayout(self.config_layout_dir()),
             CommandId::GroupSelection => Message::GroupSelection,
@@ -2808,6 +2829,9 @@ impl App {
         // Same for the vault browser, which shares the palette's shell.
         if self.vault_browser.is_some() {
             listeners.push(vault::key_event);
+        }
+        if self.note_picker.state.is_some() {
+            listeners.push(note_picker::key_event);
         }
         if self.model_picker.is_some() {
             listeners.push(model_picker::key_event);

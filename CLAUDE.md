@@ -129,7 +129,7 @@ rasterizer) stays desktop-side.
 | `ai` / `ghosts` | streamed answers; Copilot-style suggestion cards (shelved — nothing offers them; `ghosts::OFFERED`) |
 | `canvas_file` | opening, autosaving, merging outside changes into the `.canvas` file; vault roots |
 | `picker` | the panel shell shared by the palette, vault browser and the pickers |
-| `theme_picker` / `font_picker` / `model_picker` / `provider_picker` | what fills that shell besides the palette |
+| `theme_picker` / `font_picker` / `model_picker` / `provider_picker` / `note_picker` | what fills that shell besides the palette |
 | `vault` | finding the vault's boards and switching between them |
 | `switcher` | back and forward through the boards visited (⌘[ ⌘]), and where each was left |
 | `summon` | the summon key under Wayland (the desktop's portal, or COSMIC's own shortcuts), and a second launch handing over to the copy running |
@@ -1295,7 +1295,11 @@ whatever opens a `.md` here.
   size, and scrolls when its note is longer (`board::scrolls`). Only a card
   whose embeds an edit changed grows to its note when the read lands
   (`Embedded::grow`): sized as the edit ended, it had only a link to fit,
-  and stayed a line tall.
+  and stayed a line tall. A note card, the same: it scrolls whenever its
+  note is longer than it — the wheel, the thumb, the latch, as a text card
+  does — its header staying put while the note scrolls under it. It once
+  showed the note's start only, a preview of a file read in Obsidian; edited
+  on the board and brought onto it from the palette, it's read here.
 - **An embedded note is aligned as it would be on a card of its own**: by
   the same rule, by its own text (`Span::simple`), its title with it. An
   embed is passed over when the text around it is judged (`is_simple`), so
@@ -1318,6 +1322,14 @@ whatever opens a `.md` here.
   `![[…]]` — and its tasks don't tick from the card.
 - **A note card draws what its note embeds**, with its quotes' bars and its
   tables' rules, before its clip as a text card's are.
+- **A note is brought onto the board from the palette**: "Add note from
+  vault…" (`app::note_picker`) lists the vault's notes — newest first with
+  nothing typed, so today's daily note is the top row; typed into, by name,
+  then path at the alias penalty — and puts the one picked in the middle of
+  the view as a note card, which is what pasting its file from a file
+  manager makes (`paste_files`). That, and not a `[[` helper in the editor,
+  is how a note gets onto a board: ThinkBoard makes no notes and opens none
+  on their own, so it isn't the place to write links to them.
 - **Not yet:** a picture embedded (`![[photo.png]]`, which is how Obsidian
   pastes one) and a block (`#^id`) are drawn as their links, and Ask AI,
   copying and the find bar read the source. Copied HTML keeps a wikilink as

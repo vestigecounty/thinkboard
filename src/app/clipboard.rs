@@ -359,7 +359,7 @@ impl App {
     /// anything else as its path. Finder puts each file's icon on the
     /// clipboard beside it, and that icon was what pasted, whatever the file
     /// held.
-    fn paste_files(&mut self, paths: &[PathBuf], world: Point) -> Task<Message> {
+    pub(super) fn paste_files(&mut self, paths: &[PathBuf], world: Point) -> Task<Message> {
         const GAP: f32 = 20.0;
         let mut cards: Vec<CanvasNode> = paths.iter().map(|path| self.file_card(path)).collect();
         // As near square as the count allows, so a few dozen pictures don't

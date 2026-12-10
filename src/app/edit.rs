@@ -466,7 +466,7 @@ impl App {
         // clicked at the same point once it's laid out (`pending_caret`): it
         // shows the note's source where the note was drawn.
         let caret = caret_at
-            .filter(|_| target == EditTarget::Body)
+            .filter(|_| matches!(target, EditTarget::Body | EditTarget::Note { embed: None }))
             .and_then(|at| self.text_position_at(index, at));
         // Capture a pre-edit snapshot to make the edit undoable. A brand-new
         // card's is from before it was created, so the card and its first
@@ -1059,15 +1059,25 @@ impl App {
     /// opened at its top, with the caret in a paragraph that hadn't been on
     /// screen. `None` where the text can't be traced back to the source, and
     /// the click is placed the old way.
+    ///
+    /// A note card's note is found the same way, as it's drawn there: below
+    /// its header, scrolled.
     pub(super) fn text_position_at(&self, index: usize, at: Point) -> Option<text_editor::Position> {
         let node = self.nodes.get(index)?;
-        let text = node.text.as_deref()?;
+        let note = node.node_kind() == crate::model::NodeKind::Note;
+        let laid = self.laid_text(node);
+        let text = if note { laid.text } else { node.text.as_deref()? };
         let source = text.trim();
         let embeds = &self.embeds.notes;
-        let laid = self.laid_text(node);
         let scroll = board::scrolls(&self.config, &self.theme, laid, node)
             .then(|| board::scroll_offset(&self.config, &self.theme, laid, &self.node_scroll, node));
-        let frame = board::text_frame(node_world_rect(node), scroll, 1.0);
+        let card = node_world_rect(node);
+        let frame = if note {
+            let top = card.y + board::note_body_offset(node, Some(text), 1.0) - scroll.unwrap_or(0.0);
+            Rectangle { y: top, height: 0.0, ..card }
+        } else {
+            board::text_frame(card, scroll, 1.0)
+        };
         let (x, y) = (at.x - frame.x, at.y - frame.y);
         let wrap = text_raster::card_text_wrap(node.width);
         let offset = text_raster::with_markdown_layout(
