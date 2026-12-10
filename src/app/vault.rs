@@ -289,6 +289,7 @@ impl App {
         let nodes = self.nodes.clone();
         self.sync_images();
         self.notes = self.load_notes(&nodes);
+        self.embeds_for_new_board(false);
         self.cache.clear();
     }
 

@@ -51,6 +51,7 @@ mod chrome;
 mod clipboard;
 mod command;
 mod edit;
+mod embeds;
 mod ghosts;
 mod history;
 mod images;
@@ -409,6 +410,13 @@ pub(crate) enum Message {
     NodeDragEnd { index: usize, moved: bool },
     /// Open a link (from a card's text) in the default browser.
     OpenUrl(String),
+    /// Follow a wikilink (`[[note]]`) to the note it names, as written.
+    OpenNote(String),
+    /// The notes the board's cards embed, read for the board `epoch`, with
+    /// the vault's notes as the read found them.
+    EmbedsLoaded { epoch: u64, index: std::sync::Arc<thinkboard_core::embed::NoteIndex>, embeds: thinkboard_core::embed::Embeds },
+    /// A note the board shows changed on disk, or one it's missing appeared.
+    NotesChanged,
     /// Tick or clear task `task` (counting from 0) in text card `index`: a
     /// click on its box.
     ToggleTask { index: usize, task: u16 },
@@ -624,6 +632,8 @@ struct App {
     /// id. Read from the vault at load; a note that can't be read is absent and
     /// the card shows just its title.
     notes: HashMap<String, String>,
+    /// The notes the text cards embed (`![[note]]`), read from the vault.
+    embeds: embeds::Embedded,
     /// User configuration loaded at startup.
     config: config::Config,
     /// Node/card colors, optionally read from an Obsidian theme.
@@ -968,6 +978,7 @@ impl App {
             images: images::Images::default(),
             held_images: HashMap::new(),
             notes: HashMap::new(),
+            embeds: embeds::Embedded::default(),
             config,
             theme,
             canvas_path,
@@ -1057,11 +1068,20 @@ impl App {
             reveal: if windowed { 1.0 } else { 0.0 },
         };
         app.notes = app.load_notes(&app.nodes);
+        app.want_embeds();
         app.clusters = app.initial_clusters();
         app
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.dispatch(message);
+        // Whatever changed the cards on the way may have changed what they
+        // embed (`want_embeds`), from places with no task to hand back: the
+        // notes are read again from here, once, however many asked.
+        Task::batch([task, self.load_embeds()])
+    }
+
+    fn dispatch(&mut self, message: Message) -> Task<Message> {
         match message {
             // --- Camera ---
             Message::ViewportResized(size) => return self.viewport_resized(size),
@@ -1137,7 +1157,7 @@ impl App {
                 if let Some(node) = self.nodes.iter().find(|node| node.id == id) {
                     // From where it's drawn, so a step past the end that was
                     // kept raw doesn't have to be scrolled back through.
-                    let offset = board::scroll_offset(&self.config, &self.theme, &self.node_scroll, node);
+                    let offset = board::scroll_offset(&self.config, &self.theme, self.laid_text(node), &self.node_scroll, node);
                     self.node_scroll.insert(id, (offset + by).max(0.0));
                     self.cache.clear();
                 }
@@ -1361,6 +1381,7 @@ impl App {
 
             // --- The document on disk ---
             Message::SaveTick => {
+                self.save_note(false);
                 // Debounce: only write once changes have paused.
                 if should_save(
                     self.doc_dirty,
@@ -1547,6 +1568,9 @@ impl App {
 
             // --- Window lifecycle ---
             Message::OpenUrl(url) => platform::open_url(&url),
+            Message::OpenNote(note) => return self.open_note(note),
+            Message::EmbedsLoaded { epoch, index, embeds } => return self.embeds_loaded(epoch, index, embeds),
+            Message::NotesChanged => self.notes_changed(),
             Message::ToggleTask { index, task } => return self.toggle_task(index, task),
             Message::Noop => {}
             Message::FocusSettingsField { back } => {
@@ -2113,14 +2137,21 @@ impl App {
         };
         let (drag_w, drag_h) = ((cursor.x - anchor.x).abs(), (cursor.y - anchor.y).abs());
 
-        let (width, height) = if node.is_text() {
-            self.resized_text_size(node, drag_w, drag_h)
-        } else {
+        let (width, height) = match node.node_kind() {
+            NodeKind::Text => self.resized_text_size(node, drag_w, drag_h),
             // Image nodes keep their aspect ratio so the picture never
             // stretches. They're created aspect-correct (fit_image_size), so
             // preserving the current ratio holds it true.
-            let aspect = node.width / node.height;
-            arrange::aspect_locked_size(aspect, drag_w, drag_h, 80.0, 60.0)
+            NodeKind::Image => {
+                let aspect = node.width / node.height;
+                arrange::aspect_locked_size(aspect, drag_w, drag_h, 80.0, 60.0)
+            }
+            // Anything else has no shape of its own to keep — a note, a file,
+            // a link, a frame — and goes where it's dragged, down to the
+            // floor a picture has. Locked like a picture, as every card but
+            // text once was, a note card could only be scaled, never made
+            // taller for more of its note.
+            _ => (drag_w.max(80.0), drag_h.max(60.0)),
         };
 
         let node = &mut self.nodes[index];
@@ -2465,6 +2496,9 @@ impl App {
                 };
                 self.reveal = 0.0;
                 self.cache.clear();
+                // A note embedded may have been written, or made, while the
+                // board was away — today's daily note, above all.
+                self.want_embeds();
                 // Linux reopens a fresh window (it was closed to hide); its
                 // ViewportResized drives the rest. Elsewhere the resident main
                 // window is simply un-hidden.
@@ -2870,7 +2904,8 @@ impl App {
         // Autosave debounce ticks only while there are unsaved changes (never
         // for the scratch board, which is never saved, nor for a board whose
         // file has gone, which isn't until it's told to be).
-        if self.doc_dirty && !self.scratch && !self.disk.missing {
+        // And while a note's edited on the board with typing not yet written.
+        if (self.doc_dirty && !self.scratch && !self.disk.missing) || self.note_unsaved() {
             subscriptions.push(iced::time::every(SAVE_POLL).map(|_| Message::SaveTick));
         }
         // Animate the "…" dots while an AI request awaits its first token.
@@ -2881,6 +2916,12 @@ impl App {
         // scratch board has no backing file, so nothing to watch.
         if !self.scratch {
             subscriptions.push(Subscription::run_with(self.canvas_path.clone(), watch_file));
+        }
+        // And the notes it shows — embedded, or on a note card — just those,
+        // never the vault.
+        let notes = self.watched_notes();
+        if !notes.is_empty() {
+            subscriptions.push(Subscription::run_with(notes, sync::watch_notes));
         }
         // Close button / Cmd+Q: flush the autosave before quitting (the window
         // is created with exit_on_close_request off so we control this).

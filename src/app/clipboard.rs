@@ -341,6 +341,7 @@ impl App {
         // copied and pasted said "(note not found)" until the board reloaded.
         let notes = self.load_notes(&self.nodes[first..]);
         self.notes.extend(notes);
+        self.want_embeds();
         self.sync_images();
 
         self.selected = selection;

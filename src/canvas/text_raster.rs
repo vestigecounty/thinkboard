@@ -24,6 +24,70 @@ use super::markdown;
 use super::md_edit;
 use super::syntax::Syntax;
 use crate::theme::Theme;
+use thinkboard_core::embed::Embeds;
+
+/// A card's Markdown and what its `![[…]]` embeds read as: what a card's text
+/// is laid out from, and so what every cache of a layout, a measurement or a
+/// bitmap has to be keyed by — the text alone would keep drawing a note as it
+/// was before it changed on disk. Text with no embeds to read (a cluster's
+/// title, a ghost, a test's) passes as itself, through `From<&str>`.
+#[derive(Clone, Copy)]
+pub struct CardText<'a> {
+    pub text: &'a str,
+    pub embeds: &'a Embeds,
+    /// The embed being edited where it's drawn, by its number in the card
+    /// (`markdown::Span::embedded`), and the height (logical px) its editor
+    /// takes: laid out as room of that height beside its bar, which the
+    /// editor is put over.
+    pub hole: Option<(u16, f32)>,
+}
+
+static NO_EMBEDS: Embeds = Embeds::NONE;
+
+impl<'a> CardText<'a> {
+    pub fn new(text: &'a str, embeds: &'a Embeds) -> Self {
+        CardText { text, embeds, hole: None }
+    }
+}
+
+impl<'a> From<&'a str> for CardText<'a> {
+    fn from(text: &'a str) -> Self {
+        CardText::new(text, &NO_EMBEDS)
+    }
+}
+
+impl<'a> From<&'a String> for CardText<'a> {
+    fn from(text: &'a String) -> Self {
+        text.as_str().into()
+    }
+}
+
+impl CardText<'_> {
+    fn spans(&self) -> Vec<markdown::Span> {
+        markdown::parse_with(self.text.trim(), self.embeds)
+    }
+
+    /// What a cache keyed by the text takes beside it: what its embeds read as
+    /// ([`Embeds::fingerprint`]), and the room held for one being edited.
+    fn fingerprint(&self) -> u64 {
+        let embeds = self.embeds.fingerprint(self.text);
+        match self.hole {
+            None => embeds,
+            Some((embed, height)) => {
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let mut hasher = DefaultHasher::new();
+                (embeds, embed, bucket(height)).hash(&mut hasher);
+                hasher.finish()
+            }
+        }
+    }
+
+    /// Whether any of it may hold `marker`, in its own text or in a note it
+    /// embeds: for a drawing pass that skips fetching a layout when it can't.
+    pub fn may_hold(&self, marker: char) -> bool {
+        self.text.contains(marker) || self.fingerprint() != 0
+    }
+}
 
 /// Raster density multiplier over the logical size: 2x for retina backing
 /// plus a 2x reserve, so a bitmap stays sharp while zooming in up to twice
@@ -542,8 +606,8 @@ pub struct Snapshot {
 
 impl Snapshot {
     /// Whether this is `text` laid out at `width` × `height`.
-    pub fn depicts(&self, text: &str, width: f32, height: f32) -> bool {
-        self.made_of == (text_hash(text), width, height)
+    pub fn depicts<'a>(&self, text: impl Into<CardText<'a>>, width: f32, height: f32) -> bool {
+        self.made_of == (text_hash(text.into()), width, height)
     }
 
     /// Whether it was laid out at `width` × `height`. A card of any other
@@ -554,10 +618,11 @@ impl Snapshot {
     }
 }
 
-fn text_hash(text: &str) -> u64 {
+fn text_hash(text: CardText) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
+    text.text.hash(&mut hasher);
+    text.fingerprint().hash(&mut hasher);
     hasher.finish()
 }
 
@@ -717,8 +782,14 @@ pub fn measure_source_card(text: &str, wrap_width: f32, font_size: f32, theme: &
 /// scale, so a card can auto-fit the read view rather than the raw source.
 /// Colors don't affect layout, but the theme font family does, so the same
 /// theme used to render is passed in.
-pub fn measure_markdown(text: &str, wrap_width: f32, font_size: f32, theme: &Theme) -> (f32, f32) {
-    let key = (text.trim().to_owned(), bucket(wrap_width), bucket(font_size));
+pub fn measure_markdown<'a>(
+    text: impl Into<CardText<'a>>,
+    wrap_width: f32,
+    font_size: f32,
+    theme: &Theme,
+) -> (f32, f32) {
+    let text = text.into();
+    let key = (text.text.trim().to_owned(), text.fingerprint(), bucket(wrap_width), bucket(font_size));
     {
         let mut guard = MEASURE_CACHE.lock().unwrap();
         if let Some(hit) = guard.get_or_insert_with(HashMap::new).get(&key) {
@@ -735,7 +806,7 @@ pub fn measure_markdown(text: &str, wrap_width: f32, font_size: f32, theme: &The
     result
 }
 
-fn measure_markdown_uncached(text: &str, wrap_width: f32, font_size: f32, theme: &Theme) -> (f32, f32) {
+fn measure_markdown_uncached(text: CardText, wrap_width: f32, font_size: f32, theme: &Theme) -> (f32, f32) {
     let wrap_px = (wrap_width - 2.0 * MD_PADDING).max(1.0);
     let (width, height) = lay_out_markdown(text, wrap_px, Wrap::WordOrGlyph, font_size, theme);
     // Re-add the padding trimmed from the wrap so the card encloses it.
@@ -751,11 +822,11 @@ fn measure_markdown_uncached(text: &str, wrap_width: f32, font_size: f32, theme:
 /// other measurements, under a wrap no card has.
 pub fn widest_word(text: &str, font_size: f32, theme: &Theme) -> f32 {
     const EVERY_WORD_ALONE: f32 = 0.0;
-    let key = (text.trim().to_owned(), bucket(EVERY_WORD_ALONE), bucket(font_size));
+    let key = (text.trim().to_owned(), 0, bucket(EVERY_WORD_ALONE), bucket(font_size));
     if let Some(hit) = MEASURE_CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
         return hit.0;
     }
-    let (width, _) = lay_out_markdown(text, 1.0, Wrap::Word, font_size, theme);
+    let (width, _) = lay_out_markdown(text.into(), 1.0, Wrap::Word, font_size, theme);
     let mut guard = MEASURE_CACHE.lock().unwrap();
     let cache = guard.get_or_insert_with(HashMap::new);
     if cache.len() >= MEASURE_CACHE_CAP {
@@ -767,12 +838,12 @@ pub fn widest_word(text: &str, font_size: f32, theme: &Theme) -> f32 {
 
 /// Lays out `text` as Markdown in a `wrap_px` column and returns its widest
 /// line and its height.
-fn lay_out_markdown(text: &str, wrap_px: f32, wrap: Wrap, font_size: f32, theme: &Theme) -> (f32, f32) {
-    let spans = markdown::parse(text.trim());
+fn lay_out_markdown(text: CardText, wrap_px: f32, wrap: Wrap, font_size: f32, theme: &Theme) -> (f32, f32) {
+    let spans = text.spans();
     if spans.is_empty() {
         return (0.0, font_size * LINE_HEIGHT);
     }
-    let setting = Setting { wrap_px, wrap, font_size, scale: 1.0, centered: false };
+    let setting = Setting { wrap_px, wrap, font_size, scale: 1.0, centered: false, center: false, hole: text.hole };
     with_raster(|raster| {
         let laid = lay_out(&mut raster.font_system, &spans, setting, theme);
         (laid.width, laid.height)
@@ -806,7 +877,14 @@ struct Setting {
     /// The body font size, logical.
     font_size: f32,
     scale: f32,
+    /// Whether the text being laid out is centred: the preference, for text
+    /// simple enough ([`markdown::is_simple`]).
     centered: bool,
+    /// The preference (`center_card_text`), which a note embedded in the text
+    /// is centred by in turn, by the same rule, for its own text.
+    center: bool,
+    /// The embed laid out as room for its editor ([`CardText::hole`]).
+    hole: Option<(u16, f32)>,
 }
 
 impl Setting {
@@ -820,6 +898,11 @@ struct Laid {
     pieces: Vec<Piece>,
     /// Table rules, at the layout's scale, relative to its top-left.
     rules: Vec<iced::Rectangle>,
+    /// The bar down the side of each embed, likewise.
+    bars: Vec<iced::Rectangle>,
+    /// Each of the card's own embeds that's drawn, by its number
+    /// (`Span::embedded`), and the block it fills, bar to column edge.
+    embeds: Vec<(u16, iced::Rectangle)>,
     /// The widest line or table, and the height of the whole.
     width: f32,
     height: f32,
@@ -832,45 +915,133 @@ struct Piece {
     y: f32,
 }
 
-/// The spans one block is made of: a stretch between tables, or one table.
+/// The spans one block is made of: a stretch between tables and embeds, one
+/// table, or one embedded note.
 enum Block {
     Flow(std::ops::Range<usize>),
     Table(std::ops::Range<usize>),
+    Embed(std::ops::Range<usize>),
 }
 
-/// Splits `spans` into blocks: runs of spans outside a table, and each table.
-fn blocks(spans: &[markdown::Span]) -> Vec<Block> {
+/// Splits the spans in `range`, `depth` embeds deep, into blocks: runs of
+/// spans in no table, each table, and each note embedded a level deeper —
+/// whatever that note holds, tables and embeds of its own included, which are
+/// its blocks to split.
+fn blocks(spans: &[markdown::Span], range: std::ops::Range<usize>, depth: u8) -> Vec<Block> {
+    #[derive(PartialEq)]
+    enum Of {
+        Flow,
+        Table(u16),
+        Embed,
+    }
+    let of = |i: usize| match &spans[i] {
+        span if span.embed > depth => Of::Embed,
+        span => span.cell.map_or(Of::Flow, |cell| Of::Table(cell.table)),
+    };
     let mut blocks = Vec::new();
-    let mut start = 0;
-    for i in 1..=spans.len() {
-        let table = |i: usize| spans.get(i).and_then(|span| span.cell).map(|cell| cell.table);
-        if i < spans.len() && table(i) == table(start) {
+    let mut start = range.start;
+    for i in range.start + 1..=range.end {
+        if i < range.end && of(i) == of(start) {
             continue;
         }
-        blocks.push(if table(start).is_some() { Block::Table(start..i) } else { Block::Flow(start..i) });
+        blocks.push(match of(start) {
+            Of::Flow => Block::Flow(start..i),
+            Of::Table(_) => Block::Table(start..i),
+            Of::Embed => Block::Embed(start..i),
+        });
         start = i;
     }
     blocks
 }
 
+/// How far an embedded note is set in from the text beside it, and how wide
+/// the bar down its side is, in logical px — Obsidian's embed, a line in the
+/// accent with the note beside it, a little narrower for a card's width.
+pub const EMBED_INDENT: f32 = 16.0;
+pub const EMBED_BAR_WIDTH: f32 = 2.0;
+
+/// The bar down an embed's side: the accent, solid, as Obsidian draws it —
+/// where a quote's is softened, so the two read apart.
+pub fn embed_bar_color(theme: &Theme) -> Color {
+    theme.accent
+}
+
 /// Lays `spans` out, block under block, a blank line apart.
 fn lay_out(font_system: &mut FontSystem, spans: &[markdown::Span], setting: Setting, theme: &Theme) -> Laid {
+    lay_out_range(font_system, spans, 0..spans.len(), 0, setting, theme)
+}
+
+/// [`lay_out`] for the spans in `range`, `depth` embeds deep. A note embedded
+/// a level deeper is laid out the same way, in a column narrower by
+/// [`EMBED_INDENT`], and set in by it beside its bar.
+fn lay_out_range(
+    font_system: &mut FontSystem,
+    spans: &[markdown::Span],
+    range: std::ops::Range<usize>,
+    depth: u8,
+    setting: Setting,
+    theme: &Theme,
+) -> Laid {
     let gap = setting.font_px() * LINE_HEIGHT;
-    let mut laid = Laid { pieces: Vec::new(), rules: Vec::new(), width: 0.0, height: 0.0 };
-    let blocks = blocks(spans);
+    let mut laid =
+        Laid { pieces: Vec::new(), rules: Vec::new(), bars: Vec::new(), embeds: Vec::new(), width: 0.0, height: 0.0 };
+    let blocks = blocks(spans, range, depth);
+    let mut placed = false;
     for (i, block) in blocks.iter().enumerate() {
-        let y = if i == 0 { 0.0 } else { laid.height + gap };
+        let y = if placed { laid.height + gap } else { 0.0 };
         let (width, height) = match block {
             Block::Flow(range) => {
-                // The paragraph break before a table is the gap between them.
-                let before_table = matches!(blocks.get(i + 1), Some(Block::Table(_)));
-                let buffer = flow_buffer(font_system, spans, range.clone(), setting, theme, before_table);
+                // Beside a table or an embed, the paragraph break is the gap
+                // between them — and a break with nothing else between two of
+                // them is no block at all.
+                let apart = |block: Option<&Block>| matches!(block, Some(Block::Table(_) | Block::Embed(_)));
+                let (after, before) = (apart(i.checked_sub(1).and_then(|i| blocks.get(i))), apart(blocks.get(i + 1)));
+                if (after || before) && spans[range.clone()].iter().all(|span| span.text.trim().is_empty()) {
+                    continue;
+                }
+                let buffer = flow_buffer(font_system, spans, range.clone(), setting, theme, after, before);
                 let extent = buffer_extent(&buffer);
                 laid.pieces.push(Piece { buffer, x: 0.0, y });
                 extent
             }
             Block::Table(range) => lay_out_table(font_system, spans, range.clone(), setting, theme, y, &mut laid),
+            Block::Embed(range) => {
+                let indent = EMBED_INDENT * setting.scale;
+                let which = spans[range.start].embedded;
+                let height = match setting.hole {
+                    // Being edited where it's drawn: room for its editor,
+                    // which shows the note's source over it, beside its bar.
+                    Some((hole, height)) if depth == 0 && which == Some(hole) => height * setting.scale,
+                    _ => {
+                        // Aligned by the same rule as any card's text, by its
+                        // own: centred as the preference says when it's
+                        // simple, as it would be on a card of its own.
+                        let simple = spans[range.clone()].iter().find(|span| span.embed == depth + 1).is_some_and(|span| span.simple);
+                        let inner = Setting {
+                            wrap_px: (setting.wrap_px - indent).max(1.0),
+                            centered: setting.center && simple,
+                            hole: None,
+                            ..setting
+                        };
+                        let note = lay_out_range(font_system, spans, range.clone(), depth + 1, inner, theme);
+                        let shift = |r: &iced::Rectangle| iced::Rectangle { x: r.x + indent, y: r.y + y, ..*r };
+                        laid.rules.extend(note.rules.iter().map(shift));
+                        laid.bars.extend(note.bars.iter().map(shift));
+                        laid.pieces.extend(note.pieces.into_iter().map(|piece| Piece { x: piece.x + indent, y: piece.y + y, ..piece }));
+                        laid.width = laid.width.max(note.width + indent);
+                        note.height
+                    }
+                };
+                laid.bars.push(iced::Rectangle { x: 0.0, y, width: EMBED_BAR_WIDTH * setting.scale, height });
+                if depth == 0
+                    && let Some(which) = which
+                {
+                    laid.embeds.push((which, iced::Rectangle { x: 0.0, y, width: setting.wrap_px, height }));
+                }
+                (0.0, height)
+            }
         };
+        placed = true;
         laid.width = laid.width.max(width);
         laid.height = y + height;
     }
@@ -884,6 +1055,7 @@ fn flow_buffer(
     range: std::ops::Range<usize>,
     setting: Setting,
     theme: &Theme,
+    trim_start: bool,
     trim_end: bool,
 ) -> Buffer {
     let font_px = setting.font_px();
@@ -896,6 +1068,13 @@ fn flow_buffer(
         .clone()
         .map(|i| (spans[i].text.as_str(), span_attrs(&spans[i], font_px, theme).metadata(i)))
         .collect();
+    if trim_start {
+        let blank = rich.iter().take_while(|(text, _)| text.trim_start_matches('\n').is_empty()).count();
+        rich.drain(..blank);
+        if let Some((text, _)) = rich.first_mut() {
+            *text = text.trim_start_matches('\n');
+        }
+    }
     if trim_end {
         while rich.last().is_some_and(|(text, _)| text.trim_end_matches('\n').is_empty()) {
             rich.pop();
@@ -904,14 +1083,14 @@ fn flow_buffer(
             *text = text.trim_end_matches('\n');
         }
     }
+    // When centering, still left-align list items and code blocks (they read
+    // poorly centered). Worked out from the text as it's set, trimmed beside
+    // a table or an embed, so its lines are the buffer's.
+    let aligns = setting.centered.then(|| line_alignments(rich.iter().map(|(text, attrs)| (*text, &spans[attrs.metadata]))));
     let base = if setting.centered { Align::Center } else { Align::Left };
     buffer.set_rich_text(font_system, rich, &base_attrs(theme), Shaping::Advanced, Some(base));
-    // When centering, still left-align list items and code blocks (they read
-    // poorly centered).
-    if setting.centered {
-        for (line, align) in buffer.lines.iter_mut().zip(line_alignments(&spans[range])) {
-            line.set_align(Some(align));
-        }
+    for (line, align) in buffer.lines.iter_mut().zip(aligns.into_iter().flatten()) {
+        line.set_align(Some(align));
     }
     buffer.shape_until_scroll(font_system, false);
     buffer
@@ -1043,8 +1222,8 @@ fn lay_out_table(
 /// matching the plain-text look. Falls back to plain text for content with no
 /// Markdown.
 #[allow(clippy::too_many_arguments)] // one bitmap's inputs, as the other rasterizers take theirs
-pub fn snapshot_markdown(
-    text: &str,
+pub fn snapshot_markdown<'a>(
+    text: impl Into<CardText<'a>>,
     width: f32,
     height: f32,
     wrap_width: f32,
@@ -1053,13 +1232,14 @@ pub fn snapshot_markdown(
     center: bool,
     zoom: f32,
 ) -> Option<Snapshot> {
-    let spans = markdown::parse(text.trim());
+    let text = text.into();
+    let spans = text.spans();
     if spans.is_empty() {
         return None;
     }
     // Center only simple (plain/bold/italic) content; richer formatting reads
     // better left-aligned.
-    let centered = center && markdown::is_simple(text);
+    let centered = center && markdown::is_simple(text.text);
 
     let k = scale_for(zoom, width, height);
     let pixel_width = (width * k).ceil().max(1.0) as u32;
@@ -1068,7 +1248,7 @@ pub fn snapshot_markdown(
     // flush against the card edge; the centered offset applies it to both
     // sides.
     let wrap_px = ((wrap_width - 2.0 * MD_PADDING) * k).max(1.0);
-    let setting = Setting { wrap_px, wrap: Wrap::WordOrGlyph, font_size, scale: k, centered };
+    let setting = Setting { wrap_px, wrap: Wrap::WordOrGlyph, font_size, scale: k, centered, center, hole: text.hole };
 
     with_raster(|raster| {
         let laid = lay_out(&mut raster.font_system, &spans, setting, &theme);
@@ -1081,6 +1261,10 @@ pub fn snapshot_markdown(
         let rule = table_rule_color(&theme);
         for r in &laid.rules {
             fill_premultiplied(&mut pixels, pixel_width, (offset_x + r.x, offset_y + r.y, r.width, r.height), rule);
+        }
+        let embed = embed_bar_color(&theme);
+        for r in &laid.bars {
+            fill_premultiplied(&mut pixels, pixel_width, (offset_x + r.x, offset_y + r.y, r.width, r.height), embed);
         }
         for piece in &laid.pieces {
             blit_buffer(
@@ -1164,18 +1348,37 @@ pub struct TextRun {
     pub bold: bool,
     pub italic: bool,
     pub mono: bool,
-    /// The link destination when this run is part of a link, else `None`.
-    pub link: Option<String>,
+    /// Where this run links to when it's part of a link, else `None`.
+    pub link: Option<Link>,
     /// The task whose box this run is, which a click toggles
     /// (`markdown::Span::task`).
     pub task: Option<u16>,
     /// Inside a blockquote: its line gets a bar.
     pub quote: bool,
+    /// The left edge of the block it's set in (logical px, like `x`): a
+    /// quote's bar stands left of it, which in an embedded note is the
+    /// note's edge rather than the card's.
+    pub left: f32,
+    /// How many embeds deep it is (`markdown::Span::embed`): 0 is the card's
+    /// own text, which only those runs can be traced back to.
+    pub embed: u8,
+}
+
+/// Where a run of card text links to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Link {
+    /// A web address, opened in the browser.
+    Url(String),
+    /// A note a wikilink names, as written, found in the vault when it's
+    /// followed.
+    Note(String),
 }
 
 #[derive(PartialEq, Eq, Hash)]
 struct LayoutKey {
     text: String,
+    /// What its embeds read as ([`CardText::fingerprint`]).
+    embeds: u64,
     width: i32,
     height: i32,
     wrap: i32,
@@ -1195,16 +1398,19 @@ fn bucket(value: f32) -> i32 {
 struct Layout {
     runs: Vec<TextRun>,
     rules: Vec<iced::Rectangle>,
+    bars: Vec<iced::Rectangle>,
+    embeds: Vec<(u16, iced::Rectangle)>,
 }
 
 static LAYOUT_CACHE: Mutex<Option<HashMap<LayoutKey, Layout>>> = Mutex::new(None);
 const LAYOUT_CACHE_CAP: usize = 1024;
 
-/// Memoizes [`measure_markdown`] by `(trimmed text, wrap, font size)` → `(w, h)`
+/// Memoizes [`measure_markdown`] by `(trimmed text, its embeds' fingerprint,
+/// wrap, font size)` → `(w, h)`
 /// — it shapes with cosmic-text, so calling it per node per frame (node
 /// scrollbars) would stutter. Theme is treated as stable within a session, like
 /// `LAYOUT_CACHE`.
-type MeasureCache = HashMap<(String, i32, i32), (f32, f32)>;
+type MeasureCache = HashMap<(String, u64, i32, i32), (f32, f32)>;
 static MEASURE_CACHE: Mutex<Option<MeasureCache>> = Mutex::new(None);
 
 /// Empties the layout and measurement caches.
@@ -1245,8 +1451,8 @@ pub fn layout_counters() -> (u64, u64, u64) {
 /// of the runs. Dimensions are logical (unzoomed); see [`TextRun`].
 // Mirrors `snapshot_markdown`'s parameters by design.
 #[allow(clippy::too_many_arguments)]
-pub fn with_markdown_layout<R>(
-    text: &str,
+pub fn with_markdown_layout<'a, R>(
+    text: impl Into<CardText<'a>>,
     width: f32,
     height: f32,
     wrap_width: f32,
@@ -1255,28 +1461,45 @@ pub fn with_markdown_layout<R>(
     center: bool,
     f: impl FnOnce(&[TextRun]) -> R,
 ) -> R {
-    with_layout(text, width, height, wrap_width, font_size, theme, center, |layout| f(&layout.runs))
+    with_layout(text.into(), width, height, wrap_width, font_size, theme, center, |layout| f(&layout.runs))
 }
 
-/// The rules of the tables in `text`, laid out as [`with_markdown_layout`]
-/// lays out its runs — from the same cached layout.
+/// The rules of the tables in `text`, and the bars beside its embeds, laid out
+/// as [`with_markdown_layout`] lays out its runs — from the same cached layout.
 #[allow(clippy::too_many_arguments)]
-pub fn with_markdown_rules<R>(
-    text: &str,
+pub fn with_markdown_rules<'a, R>(
+    text: impl Into<CardText<'a>>,
     width: f32,
     height: f32,
     wrap_width: f32,
     font_size: f32,
     theme: Theme,
     center: bool,
-    f: impl FnOnce(&[iced::Rectangle]) -> R,
+    f: impl FnOnce(&[iced::Rectangle], &[iced::Rectangle]) -> R,
 ) -> R {
-    with_layout(text, width, height, wrap_width, font_size, theme, center, |layout| f(&layout.rules))
+    with_layout(text.into(), width, height, wrap_width, font_size, theme, center, |layout| f(&layout.rules, &layout.bars))
+}
+
+/// The card's own embeds that are drawn, each by its number
+/// (`markdown::Span::embedded`) with the block it fills (logical px, from the
+/// card's top-left, as [`with_markdown_layout`] places its runs): where a
+/// double-click edits one, and where its editor goes.
+#[allow(clippy::too_many_arguments)]
+pub fn markdown_embeds<'a>(
+    text: impl Into<CardText<'a>>,
+    width: f32,
+    height: f32,
+    wrap_width: f32,
+    font_size: f32,
+    theme: Theme,
+    center: bool,
+) -> Vec<(u16, iced::Rectangle)> {
+    with_layout(text.into(), width, height, wrap_width, font_size, theme, center, |layout| layout.embeds.clone())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn with_layout<R>(
-    text: &str,
+    text: CardText,
     width: f32,
     height: f32,
     wrap_width: f32,
@@ -1286,7 +1509,8 @@ fn with_layout<R>(
     f: impl FnOnce(&Layout) -> R,
 ) -> R {
     let key = LayoutKey {
-        text: text.to_owned(),
+        text: text.text.to_owned(),
+        embeds: text.fingerprint(),
         width: bucket(width),
         height: bucket(height),
         wrap: bucket(wrap_width),
@@ -1321,7 +1545,7 @@ fn with_layout<R>(
 /// runs and table rules. Line breaks are scale-invariant, so drawing scales
 /// these by zoom.
 fn shape_markdown_logical(
-    text: &str,
+    text: CardText,
     width: f32,
     height: f32,
     wrap_width: f32,
@@ -1329,14 +1553,14 @@ fn shape_markdown_logical(
     theme: Theme,
     center: bool,
 ) -> Layout {
-    let spans = markdown::parse(text.trim());
+    let spans = text.spans();
     if spans.is_empty() {
         return Layout::default();
     }
     // Center only simple (plain/bold/italic) content; see `snapshot_markdown`.
-    let centered = center && markdown::is_simple(text);
+    let centered = center && markdown::is_simple(text.text);
     let wrap_px = (wrap_width - 2.0 * MD_PADDING).max(1.0);
-    let setting = Setting { wrap_px, wrap: Wrap::WordOrGlyph, font_size, scale: 1.0, centered };
+    let setting = Setting { wrap_px, wrap: Wrap::WordOrGlyph, font_size, scale: 1.0, centered, center, hole: text.hole };
 
     with_raster(|raster| {
         let laid = lay_out(&mut raster.font_system, &spans, setting, &theme);
@@ -1369,21 +1593,26 @@ fn shape_markdown_logical(
                             bold: span.is_some_and(|s| s.bold || s.heading > 0),
                             italic: span.is_some_and(|s| s.italic),
                             mono: span.is_some_and(|s| s.code),
-                            link: span.and_then(|s| s.url.clone()),
+                            link: span.and_then(|s| {
+                                s.url.clone().map(Link::Url).or_else(|| s.note.clone().map(Link::Note))
+                            }),
                             task: span.and_then(|s| s.task),
                             quote: span.is_some_and(|s| s.quote),
+                            left: offset_x + piece.x,
+                            embed: span.map_or(0, |s| s.embed),
                         });
                     }
                     i = j;
                 }
             }
         }
-        let rules = laid
-            .rules
-            .iter()
-            .map(|rule| iced::Rectangle { x: offset_x + rule.x, y: offset_y + rule.y, ..*rule })
-            .collect();
-        Layout { runs, rules }
+        let place = |rule: &iced::Rectangle| iced::Rectangle { x: offset_x + rule.x, y: offset_y + rule.y, ..*rule };
+        Layout {
+            runs,
+            rules: laid.rules.iter().map(place).collect(),
+            bars: laid.bars.iter().map(place).collect(),
+            embeds: laid.embeds.iter().map(|(which, block)| (*which, place(block))).collect(),
+        }
     })
 }
 
@@ -1391,7 +1620,7 @@ fn shape_markdown_logical(
 /// lines left-align (centered lists/code read poorly); headings and paragraphs
 /// stay centered. One entry per `\n`-delimited line, matching the buffer's
 /// lines.
-fn line_alignments(spans: &[markdown::Span]) -> Vec<Align> {
+fn line_alignments<'a>(parts: impl IntoIterator<Item = (&'a str, &'a markdown::Span)>) -> Vec<Align> {
     let mut aligns = Vec::new();
     let mut has_content = false;
     let mut all_code = true;
@@ -1403,8 +1632,8 @@ fn line_alignments(spans: &[markdown::Span]) -> Vec<Align> {
         aligns.push(if left { Align::Left } else { Align::Center });
     };
 
-    for span in spans {
-        for (i, part) in span.text.split('\n').enumerate() {
+    for (text, span) in parts {
+        for (i, part) in text.split('\n').enumerate() {
             if i > 0 {
                 finish(&mut aligns, has_content, all_code, bullet);
                 (has_content, all_code, bullet, line_start) = (false, true, false, true);
@@ -1733,7 +1962,7 @@ mod measure_tests {
         warm_up();
         let theme = Theme::default();
         let wrap = card_text_wrap(420.0);
-        let (runs, rules) = with_layout(TABLE, 420.0, 300.0, wrap, 17.0, theme, false, |layout| {
+        let (runs, rules) = with_layout(TABLE.into(), 420.0, 300.0, wrap, 17.0, theme, false, |layout| {
             (layout.runs.clone(), layout.rules.clone())
         });
         let at = |text: &str| runs.iter().find(|run| run.text == text).unwrap_or_else(|| panic!("no run {text:?}"));
@@ -1763,12 +1992,12 @@ mod measure_tests {
         let theme = Theme::default();
         let text = "| Short | A column with far more in it than the card has room for on one line |\n|---|---|\n| a | b |";
         let wrap = card_text_wrap(260.0);
-        let rules = with_layout(text, 260.0, 300.0, wrap, 17.0, theme, false, |layout| layout.rules.clone());
+        let rules = with_layout(text.into(), 260.0, 300.0, wrap, 17.0, theme, false, |layout| layout.rules.clone());
         let width = rules.iter().map(|rule| rule.x + rule.width).fold(0.0, f32::max)
             - rules.iter().map(|rule| rule.x).fold(f32::MAX, f32::min);
         assert!(width <= wrap - 2.0 * MD_PADDING + 0.5, "the table fits its card: {width}");
         // And the short column keeps its word whole rather than being squeezed.
-        let runs = with_layout(text, 260.0, 300.0, wrap, 17.0, theme, false, |layout| layout.runs.clone());
+        let runs = with_layout(text.into(), 260.0, 300.0, wrap, 17.0, theme, false, |layout| layout.runs.clone());
         assert!(runs.iter().any(|run| run.text == "Short"), "{:?}", runs.iter().map(|r| &r.text).collect::<Vec<_>>());
     }
 
@@ -2032,6 +2261,8 @@ mod measure_tests {
             link: None,
             task: None,
             quote: false,
+            left: 0.0,
+            embed: 0,
         };
         assert!(run_advance("Think", &run(true), &theme) > run_advance("Think", &run(false), &theme) + 1.0);
     }
@@ -2062,11 +2293,15 @@ mod measure_tests {
             heading: 0,
             link: false,
             url: None,
+            note: None,
             syntax: Syntax::Plain,
             quote: false,
             muted: false,
             cell: None,
             task: None,
+            embed: 0,
+            embedded: None,
+            simple: false,
         };
         let (prose, code) = (span(false), span(true));
         assert_eq!(span_attrs(&prose, 17.0, &theme).font_features.features, SINGLE_STOREY_A);

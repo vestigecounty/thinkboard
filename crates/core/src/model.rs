@@ -383,7 +383,7 @@ impl CanvasDocument {
 }
 
 /// Writes `bytes` to `path` in one step as far as a reader can tell: into a
-/// file beside it, then renamed over it.
+/// file beside it, then renamed over it. A board, and a note edited on one.
 ///
 /// A plain write truncates the file and then fills it, and Obsidian watches
 /// the vault and reads a changed canvas straight away — so it could read one
@@ -392,7 +392,7 @@ impl CanvasDocument {
 /// copy; and it keeps the file's permissions. Where the rename is refused — on
 /// Windows, a file another program holds open — it falls back to writing in
 /// place, which is what it always did.
-fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
         return std::fs::write(path, bytes);

@@ -4,16 +4,21 @@
 //! inline style (bold/italic/code/link) and block context (heading level,
 //! list bullets, paragraph breaks). The rasterizer turns each span into a
 //! cosmic-text attribute run. A table's cells are spans too, each marked with
-//! where it sits ([`Cell`]), which the desktop lays out as a grid. This is
-//! intentionally simple: no images or block backgrounds yet.
+//! where it sits ([`Cell`]), which the desktop lays out as a grid. An
+//! Obsidian embed, `![[note]]`, is the note's own spans spliced in, each
+//! marked with how deep it is ([`Span::embed`]), which the desktop sets in
+//! under a bar. This is intentionally simple: no images or block backgrounds
+//! yet.
 
+use crate::embed::{self, Embeds};
 use crate::syntax::{self, Syntax};
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
 
-/// What Markdown this module reads, beyond CommonMark: task lists and tables,
-/// both of which Obsidian renders. `is_simple` parses with the same set, or a
-/// table would read to it as a paragraph of pipes.
-pub(crate) const EXTENSIONS: Options = Options::ENABLE_TASKLISTS.union(Options::ENABLE_TABLES);
+/// What Markdown this module reads, beyond CommonMark: task lists, tables and
+/// wikilinks, all of which Obsidian renders. `is_simple` parses with the same
+/// set, or a table would read to it as a paragraph of pipes.
+pub(crate) const EXTENSIONS: Options =
+    Options::ENABLE_TASKLISTS.union(Options::ENABLE_TABLES).union(Options::ENABLE_WIKILINKS);
 
 /// A run of text sharing one style.
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +35,10 @@ pub struct Span {
     /// The link's destination, when this span is part of a link — from
     /// `[text](url)`, an `<url>` autolink, or a bare `http(s)://…` URL.
     pub url: Option<String>,
+    /// The note a wikilink names, as written (`note`, `note#Heading`), when
+    /// this span is part of one — found in the vault only when it's followed.
+    /// Also an embed drawn as its link: a picture, or a note not drawn.
+    pub note: Option<String>,
     /// Syntax class within a highlighted code block (`Plain` elsewhere).
     pub syntax: Syntax,
     /// Inside a blockquote — drawn muted, beside a bar.
@@ -42,6 +51,19 @@ pub struct Span {
     /// order — what a click on it ticks or clears ([`toggle_task`]). Only the
     /// box carries it, not the item's text or its indent.
     pub task: Option<u16>,
+    /// How many embeds deep this span is: 0 for the card's own text, 1 for a
+    /// note it embeds, 2 for one that note embeds. Consecutive spans of one
+    /// depth or more are one embedded block.
+    pub embed: u8,
+    /// Which of the card's own `![[…]]` it was drawn from, counting every one
+    /// in the card's text, drawn or not, as `embed::occurrences` does: what a
+    /// double-click in an embedded note edits. A nested note's spans carry the
+    /// card's embed they're inside.
+    pub embedded: Option<u16>,
+    /// Whether the document it's from — the card's text, or the note it was
+    /// embedded from — is simple enough to centre ([`is_simple`]). An
+    /// embedded note is aligned by its own, as it would be on a card.
+    pub simple: bool,
 }
 
 /// Where a span sits in a table. Cells come in reading order — the header row,
@@ -91,8 +113,23 @@ impl Table {
 /// Parses `source` into styled spans. Block breaks are encoded as spans of
 /// `"\n\n"`; list items get a `"• "` prefix and a trailing newline — a task
 /// item a `"□ "` or `"☑ "` in its place, as Obsidian draws a checkbox rather
-/// than a bullet. A finished task's text, and a quote's, are `muted`.
+/// than a bullet. A finished task's text, and a quote's, are `muted`. An
+/// embed is drawn as its link: nothing here has read the note.
 pub fn parse(source: &str) -> Vec<Span> {
+    parse_with(source, &Embeds::NONE)
+}
+
+/// [`parse`], with each `![[note]]` that `embeds` has read drawn as that note:
+/// its spans in the embed's place, a block of their own, a level deeper
+/// ([`Span::embed`]). A note embedded is parsed as a document of its own, as
+/// Obsidian renders one — a fence it leaves open can't swallow the card.
+pub fn parse_with(source: &str, embeds: &Embeds) -> Vec<Span> {
+    document(source, embeds, &mut Vec::new())
+}
+
+/// The spans of one document — a card's text, or a note embedded in it —
+/// with `open` the notes it's embedded in, outermost first, by path.
+fn document(source: &str, embeds: &Embeds, open: &mut Vec<String>) -> Vec<Span> {
     let mut out: Vec<Span> = Vec::new();
     let mut bold = 0u32;
     let mut italic = 0u32;
@@ -100,6 +137,15 @@ pub fn parse(source: &str) -> Vec<Span> {
     // The destination of the link currently open (if any), so its text spans
     // carry it. Kept in lockstep with `link`.
     let mut link_url: Option<String> = None;
+    // The note the wikilink open names, likewise, and whether its label has
+    // been written already (an unpiped one is labelled from its target, not
+    // from the text the parser gives it).
+    let mut link_note: Option<String> = None;
+    let mut labelled = false;
+    // Inside an embed's `![[…]]`, whose text is the target and not to draw;
+    // and how many have been met, drawn or not.
+    let mut in_embed = 0u32;
+    let mut embeds_met = 0u16;
     let mut heading = 0u8;
     let mut list_depth = 0usize;
     let mut quote_depth = 0usize;
@@ -125,12 +171,22 @@ pub fn parse(source: &str) -> Vec<Span> {
             heading,
             link: url.is_some(),
             url,
+            note: None,
             syntax: Syntax::Plain,
             quote: false,
             muted: false,
             cell: None,
             task: None,
+            embed: 0,
+            embedded: None,
+            simple: false,
         };
+    // A wikilink's text, which reads as a link and names a note.
+    let wiki = |text: &str, note: &str, bold: bool, italic: bool, heading: u8| Span {
+        link: true,
+        note: Some(note.to_owned()),
+        ..plain(text, false, bold, italic, heading, None)
+    };
     // Quote, done-task and table-cell styling is a property of where a span
     // falls, so it is stamped on here rather than threaded through every
     // constructor. A macro, not a closure: a closure would hold `out` for the
@@ -143,6 +199,15 @@ pub fn parse(source: &str) -> Vec<Span> {
     }
 
     for event in Parser::new_ext(source, EXTENSIONS) {
+        // An embed's own text is its target, already dealt with.
+        if in_embed > 0 {
+            match event {
+                Event::Start(Tag::Image { .. }) => in_embed += 1,
+                Event::End(TagEnd::Image) => in_embed -= 1,
+                _ => {}
+            }
+            continue;
+        }
         let (quoted, set_back) = (quote_depth > 0, quote_depth > 0 || task_done);
         let cell = table.as_ref().map(Table::cell);
         macro_rules! push {
@@ -155,6 +220,42 @@ pub fn parse(source: &str) -> Vec<Span> {
                 Tag::Heading { level, .. } => heading = heading_level(level),
                 Tag::Strong => bold += 1,
                 Tag::Emphasis => italic += 1,
+                Tag::Link { link_type: LinkType::WikiLink { has_pothole }, dest_url, .. } => {
+                    link += 1;
+                    if !has_pothole {
+                        push!(wiki(&wiki_label(&dest_url), &dest_url, bold > 0, italic > 0, heading));
+                    }
+                    labelled = !has_pothole;
+                    link_note = Some(dest_url.to_string());
+                }
+                Tag::Image { link_type: LinkType::WikiLink { .. }, dest_url, .. } => {
+                    in_embed = 1;
+                    let this = embeds_met;
+                    embeds_met = embeds_met.saturating_add(1);
+                    match embedded(&dest_url, embeds, open, cell.is_some()) {
+                        Some(mut spans) => {
+                            // The note's own quotes, tasks and tables are its
+                            // own, so its spans aren't stamped with the
+                            // card's context as `push!` would. Its tasks
+                            // don't tick from here, and its tables are
+                            // numbered after the card's so far.
+                            let first = tables;
+                            for span in &mut spans {
+                                span.embed += 1;
+                                span.task = None;
+                                // Numbered as this document numbers them: the
+                                // card's own numbering is the one that's left.
+                                span.embedded = Some(this);
+                                if let Some(cell) = &mut span.cell {
+                                    cell.table += first;
+                                    tables = tables.max(cell.table + 1);
+                                }
+                            }
+                            out.extend(spans);
+                        }
+                        None => push!(wiki(&wiki_label(&dest_url), &dest_url, bold > 0, italic > 0, heading)),
+                    }
+                }
                 Tag::Link { dest_url, .. } => {
                     link += 1;
                     link_url = Some(dest_url.to_string());
@@ -196,6 +297,8 @@ pub fn parse(source: &str) -> Vec<Span> {
                     link = link.saturating_sub(1);
                     if link == 0 {
                         link_url = None;
+                        link_note = None;
+                        labelled = false;
                     }
                 }
                 TagEnd::CodeBlock => {
@@ -209,11 +312,15 @@ pub fn parse(source: &str) -> Vec<Span> {
                                 heading: 0,
                                 link: false,
                                 url: None,
+                                note: None,
                                 syntax,
                                 quote: false,
                                 muted: false,
                                 cell: None,
                                 task: None,
+                                embed: 0,
+                                embedded: None,
+                                simple: false,
                             });
                         }
                     }
@@ -255,9 +362,11 @@ pub fn parse(source: &str) -> Vec<Span> {
                 TagEnd::Table => table = None,
                 _ => {}
             },
-            Event::Text(text) => match &mut code_block {
-                Some(block) => block.source.push_str(&text),
-                None => push!(plain(&text, false, bold > 0, italic > 0, heading, link_url.clone())),
+            Event::Text(text) => match (&mut code_block, &link_note) {
+                (Some(block), _) => block.source.push_str(&text),
+                (None, Some(_)) if labelled => {}
+                (None, Some(note)) => push!(wiki(&text, note, bold > 0, italic > 0, heading)),
+                (None, None) => push!(plain(&text, false, bold > 0, italic > 0, heading, link_url.clone())),
             },
             Event::Code(text) => push!(plain(&text, true, bold > 0, italic > 0, heading, None)),
             // Obsidian's default renders a single newline as a line break
@@ -296,7 +405,92 @@ pub fn parse(source: &str) -> Vec<Span> {
 
     autolink_bare_urls(&mut out);
     trim_blank_edges(&mut out);
+    // Its own spans, which a note embedded in it doesn't share.
+    let simple = is_simple(source);
+    for span in out.iter_mut().filter(|span| span.embed == 0) {
+        span.simple = simple;
+    }
     out
+}
+
+/// What an embed of `target` draws, when it draws more than its link: the
+/// note's spans — or its section's, for `note#Heading` — or a line saying why
+/// there's nothing to show. `None` leaves it a link: a picture or a block
+/// (not drawn in place yet), a note not looked for, one already open above
+/// it or too deep, or an embed inside a table cell, which has no room for one.
+fn embedded(target: &str, embeds: &Embeds, open: &mut Vec<String>, in_cell: bool) -> Option<Vec<Span>> {
+    let (name, section) = embed::split(target);
+    if in_cell || !embed::is_note(target) || section.is_some_and(|section| section.starts_with('^')) {
+        return None;
+    }
+    let Some(note) = embeds.lookup(target)? else {
+        return Some(vec![aside(format!("{name} isn't in the vault yet"))]);
+    };
+    let path = note.path.to_lowercase();
+    if open.len() >= embed::MAX_DEPTH || open.contains(&path) {
+        return None;
+    }
+    let text = match section {
+        Some(heading) => match embed::section(&note.text, heading) {
+            Some(text) => text,
+            None => return Some(vec![aside(format!("{name} has no heading \u{201C}{heading}\u{201D}"))]),
+        },
+        None => &note.text,
+    };
+    open.push(path);
+    let mut spans = document(text.trim(), embeds, open);
+    open.pop();
+    // Its bar alone, with nothing beside it, reads as nothing at all.
+    if spans.is_empty() {
+        return Some(vec![aside(format!("{name} is empty"))]);
+    }
+    // A note embedded whole is headed with its name, as Obsidian heads it —
+    // its inline title. Set as a third-level heading: in a first heading's
+    // size it stood over the note's own as large as they were, too big for
+    // a card. A section starts with its own heading, and a note whose first
+    // heading is its name says it already: headed again, the same words
+    // stood twice, as they did on a note card's header.
+    let title = embed::note_name(&note.path);
+    if section.is_none() && !embed::first_heading_is(&note.text, title) {
+        // Aligned with the note it heads.
+        let simple = spans.first().is_some_and(|span| span.simple);
+        let heading = |text: &str| Span { heading: 3, simple, ..aside(text.to_owned()) };
+        let blank = Span { heading: 0, ..heading("\n\n") };
+        spans.splice(0..0, [Span { italic: false, muted: false, ..heading(title) }, Span { italic: false, muted: false, ..blank }]);
+    }
+    Some(spans)
+}
+
+/// A line an embed shows in place of its note: set back, in italics.
+fn aside(text: String) -> Span {
+    Span {
+        text,
+        bold: false,
+        italic: true,
+        code: false,
+        heading: 0,
+        link: false,
+        url: None,
+        note: None,
+        syntax: Syntax::Plain,
+        quote: false,
+        muted: true,
+        cell: None,
+        task: None,
+        embed: 0,
+        embedded: None,
+        simple: true,
+    }
+}
+
+/// What a wikilink reads as when it has no label of its own: its target, a
+/// section after a `>` as Obsidian writes it (`Plans > Lisbon`).
+fn wiki_label(target: &str) -> String {
+    match embed::split(target) {
+        ("", Some(section)) => section.to_owned(),
+        (note, Some(section)) => format!("{note} > {section}"),
+        (note, None) => note.to_owned(),
+    }
 }
 
 /// `source` with its `n`th task — counting from 0, as [`Span::task`] does —
@@ -415,9 +609,26 @@ fn url_end(text: &str, start: usize) -> usize {
 /// code, links, blockquotes, rules, images — reads better left-aligned.
 /// Checked against the raw events (not our span model) so block constructs the
 /// spans flatten away are still caught.
+///
+/// An embedded note, `![[note]]`, is passed over: it's a block of its own,
+/// aligned by the same rule as its own text ([`Span::simple`]), as it would
+/// be on a card of its own. Left out, it took the centring from the card's
+/// text around it, which was as simple as ever.
 pub fn is_simple(source: &str) -> bool {
+    let mut in_embed = 0u32;
     for event in Parser::new_ext(source.trim(), EXTENSIONS) {
+        if in_embed > 0 {
+            match event {
+                Event::Start(Tag::Image { .. }) => in_embed += 1,
+                Event::End(TagEnd::Image) => in_embed -= 1,
+                _ => {}
+            }
+            continue;
+        }
         match event {
+            Event::Start(Tag::Image { link_type: LinkType::WikiLink { .. }, dest_url, .. }) if embed::is_note(&dest_url) => {
+                in_embed = 1;
+            }
             Event::Start(Tag::Paragraph | Tag::Emphasis | Tag::Strong)
             | Event::End(TagEnd::Paragraph | TagEnd::Emphasis | TagEnd::Strong)
             | Event::Text(_)
@@ -477,7 +688,7 @@ pub fn flatten_tables(spans: Vec<Span>) -> Vec<Span> {
             _ => "",
         };
         if !gap.is_empty() {
-            out.push(Span { text: gap.to_owned(), bold: false, link: false, url: None, cell: None, ..span.clone() });
+            out.push(Span { text: gap.to_owned(), bold: false, link: false, url: None, note: None, cell: None, ..span.clone() });
         }
         last = span.cell;
         out.push(Span { cell: None, ..span });
@@ -708,5 +919,155 @@ mod tests {
         // Obsidian-style: a single newline stays a break, not a re-flowed space.
         let spans = parse("first line\nsecond line");
         assert!(text_of(&spans).contains("first line\nsecond line"));
+    }
+
+    /// Embeds of these notes, by name, each at `<name>.md`.
+    fn embeds(notes: &[(&str, &str)]) -> Embeds {
+        let index = embed::NoteIndex::from_paths(notes.iter().map(|(name, _)| format!("{name}.md")));
+        let texts: Vec<String> = notes.iter().map(|(name, _)| format!("![[{name}]]")).collect();
+        let read = |path: &str| {
+            notes.iter().find(|(name, _)| format!("{name}.md") == path).map(|(_, text)| (*text).to_owned())
+        };
+        embed::load(texts.iter().map(String::as_str), &index, "", read)
+    }
+
+    fn notes_named(spans: &[Span]) -> Vec<(&str, &str)> {
+        spans.iter().filter_map(|s| Some((s.text.as_str(), s.note.as_deref()?))).collect()
+    }
+
+    #[test]
+    fn a_wikilink_reads_as_its_label_and_names_its_note() {
+        let spans = parse("See [[Ideas]], [[Plans#Lisbon]] and [[2026-12-10|today]].");
+        assert_eq!(text_of(&spans), "See Ideas, Plans > Lisbon and today.");
+        assert_eq!(
+            notes_named(&spans),
+            [("Ideas", "Ideas"), ("Plans > Lisbon", "Plans#Lisbon"), ("today", "2026-12-10")]
+        );
+        assert!(spans.iter().filter(|s| s.note.is_some()).all(|s| s.link && s.url.is_none()));
+        // In code it's what was typed.
+        assert_eq!(text_of(&parse("`[[Ideas]]`")), "[[Ideas]]");
+    }
+
+    #[test]
+    fn an_embed_nobody_has_read_is_its_link() {
+        let spans = parse("![[2026-12-10]]");
+        assert_eq!(notes_named(&spans), [("2026-12-10", "2026-12-10")]);
+        assert!(spans.iter().all(|s| s.embed == 0));
+    }
+
+    #[test]
+    fn an_embedded_note_is_its_own_spans_a_level_deeper() {
+        let day = "# Day\n\n- [ ] call Ana\n\n> said so\n\n| a |\n|---|\n| 1 |";
+        let card = "Before\n\n![[Day]]\n\n- [ ] mine\n\n| x |\n|---|\n| y |";
+        let spans = parse_with(card, &embeds(&[("Day", day)]));
+        let inside: Vec<&Span> = spans.iter().filter(|s| s.embed == 1).collect();
+        let text: String = inside.iter().map(|s| s.text.as_str()).collect();
+        assert!(text.starts_with("Day") && text.contains("call Ana") && text.contains("said so"), "{text:?}");
+        assert!(inside.iter().find(|s| s.text == "Day").is_some_and(|s| s.heading == 1));
+        // Its quote is its own; its task doesn't tick from the card, and the
+        // card's own task is still the first.
+        assert!(inside.iter().any(|s| s.quote && s.text.contains("said so")));
+        assert!(inside.iter().all(|s| s.task.is_none()));
+        assert_eq!(spans.iter().filter_map(|s| s.task).collect::<Vec<_>>(), [0]);
+        // Its table and the card's are two tables.
+        let table_of = |text: &str| spans.iter().find(|s| s.text == text).and_then(|s| s.cell).map(|c| c.table);
+        assert_eq!((table_of("1"), table_of("y")), (Some(0), Some(1)));
+        // One block: nothing of the card's between the note's spans.
+        let first = spans.iter().position(|s| s.embed == 1).unwrap();
+        let last = spans.iter().rposition(|s| s.embed == 1).unwrap();
+        assert!(spans[first..=last].iter().all(|s| s.embed == 1));
+    }
+
+    #[test]
+    fn an_embed_mid_sentence_still_shows_the_note() {
+        let spans = parse_with("Today: ![[Day]] and on.", &embeds(&[("Day", "plans")]));
+        assert_eq!(spans.iter().filter(|s| s.embed == 1).map(|s| s.text.as_str()).collect::<String>(), "Day\n\nplans");
+        assert!(text_of(&spans).starts_with("Today: ") && text_of(&spans).ends_with(" and on."));
+    }
+
+    #[test]
+    fn a_note_embedded_whole_is_headed_with_its_name_once() {
+        let spans = parse_with("![[plans]]", &embeds(&[("Plans", "Lisbon")]));
+        // Its file's name, as written there, set as a first heading.
+        let title = &spans[0];
+        assert_eq!((title.text.as_str(), title.heading, title.embed), ("Plans", 3, 1));
+        assert_eq!(text_of(&spans), "Plans\n\nLisbon");
+        // Not when it's headed with its name already.
+        let spans = parse_with("![[Plans]]", &embeds(&[("Plans", "# Plans\n\nLisbon")]));
+        assert_eq!(text_of(&spans), "Plans\n\nLisbon");
+        assert_eq!(spans.iter().filter(|s| s.text == "Plans").count(), 1);
+    }
+
+    #[test]
+    fn an_embed_of_a_section_is_that_section() {
+        let plans = "# Trip\n\n## Lisbon\n\ntram\n\n## Porto\n\nwine";
+        let spans = parse_with("![[Plans#Lisbon]]", &embeds(&[("Plans", plans)]));
+        assert_eq!(text_of(&spans), "Lisbon\n\ntram");
+        let spans = parse_with("![[Plans#Madrid]]", &embeds(&[("Plans", plans)]));
+        assert_eq!(text_of(&spans), "Plans has no heading \u{201C}Madrid\u{201D}");
+    }
+
+    #[test]
+    fn a_note_not_in_the_vault_says_so_in_its_place() {
+        let spans = parse_with("![[2026-12-10]]", &embeds(&[("Day", "x")]));
+        // Not looked for: it wasn't among the texts loaded.
+        assert_eq!(notes_named(&spans), [("2026-12-10", "2026-12-10")]);
+        let index = embed::NoteIndex::default();
+        let missing = embed::load(["![[2026-12-10]]"], &index, "", |_| None);
+        let spans = parse_with("![[2026-12-10]]", &missing);
+        assert_eq!(text_of(&spans), "2026-12-10 isn't in the vault yet");
+        assert!(spans.iter().all(|s| s.embed == 1 && s.muted && s.italic));
+    }
+
+    #[test]
+    fn a_note_embedding_itself_stops_at_its_link() {
+        let spans = parse_with("![[Loop]]", &embeds(&[("Loop", "again ![[Loop]]")]));
+        assert_eq!(text_of(&spans), "Loop\n\nagain Loop");
+        assert_eq!(notes_named(&spans), [("Loop", "Loop")]);
+        assert!(spans.iter().all(|s| s.embed == 1));
+    }
+
+    #[test]
+    fn an_embedded_span_knows_which_of_the_cards_embeds_it_came_from() {
+        // The picture counts, drawn or not, so the numbers match where each
+        // `![[…]]` is written.
+        let spans = parse_with("![[photo.png]]\n\n![[A]]\n\n![[B]]", &embeds(&[("A", "a ![[B]]"), ("B", "b")]));
+        let from = |text: &str| spans.iter().find(|s| s.text.contains(text) && s.embed > 0).and_then(|s| s.embedded);
+        // A's own spans and the B nested in it are both from the card's 2nd.
+        assert_eq!(from("a "), Some(1));
+        assert_eq!(spans.iter().filter(|s| s.text == "b").map(|s| s.embedded).collect::<Vec<_>>(), [Some(1), Some(2)]);
+        assert!(spans.iter().filter(|s| s.embed == 0).all(|s| s.embedded.is_none()));
+    }
+
+    #[test]
+    fn an_embed_leaves_the_text_around_it_as_simple_as_it_was() {
+        assert!(is_simple("Lyrics:\n\n![[Song]]\n\nabove"));
+        // A link is still a link, and a picture still a picture.
+        assert!(!is_simple("See [[Song]]"));
+        assert!(!is_simple("![[photo.png]]"));
+    }
+
+    #[test]
+    fn an_embedded_note_is_as_simple_as_its_own_text() {
+        let notes = embeds(&[("Poem", "a line\nanother line"), ("Plan", "- a list")]);
+        let spans = parse_with("Lyrics:\n\n![[Poem]]\n\n![[Plan]]", &notes);
+        let simple = |text: &str| spans.iter().find(|s| s.text.contains(text)).map(|s| s.simple);
+        assert_eq!(simple("Lyrics"), Some(true), "the card's text");
+        assert_eq!(simple("a line"), Some(true));
+        assert_eq!(simple("Poem"), Some(true), "and its title with it");
+        assert_eq!(simple("a list"), Some(false));
+    }
+
+    #[test]
+    fn notes_embedding_notes_nest_a_level_each() {
+        let spans = parse_with("![[A]]", &embeds(&[("A", "a ![[B]]"), ("B", "b")]));
+        let depth_of = |text: &str| spans.iter().find(|s| s.text.contains(text)).map(|s| s.embed);
+        assert_eq!((depth_of("a"), depth_of("b")), (Some(1), Some(2)));
+    }
+
+    #[test]
+    fn a_picture_or_a_block_embedded_is_its_link_for_now() {
+        let spans = parse_with("![[photo.png]] ![[Day#^abc]]", &embeds(&[("Day", "x")]));
+        assert_eq!(notes_named(&spans), [("photo.png", "photo.png"), ("Day > ^abc", "Day#^abc")]);
     }
 }

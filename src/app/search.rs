@@ -111,8 +111,8 @@ impl App {
     fn scroll_to_hit(&mut self, index: usize, ordinal: usize) -> Option<f32> {
         let query = self.search.as_ref()?.query.clone();
         let node = self.nodes.get(index)?;
-        let text = node.text.as_deref()?;
-        let scrolls = board::scrolls(&self.config, node);
+        let text = text_raster::CardText::new(node.text.as_deref()?, &self.embeds.notes);
+        let scrolls = board::scrolls(&self.config, &self.theme, text, node);
         // Laid out as it's drawn, from the top: how far down is the hit?
         let frame = board::text_frame(node_world_rect(node), scrolls.then_some(0.0), 1.0);
         let wrap = text_raster::card_text_wrap(node.width);
@@ -125,7 +125,9 @@ impl App {
             self.theme,
             self.config.center_card_text,
             |runs| {
+                // The card's own runs, which are what was searched.
                 runs.iter()
+                    .filter(|run| run.embed == 0)
                     .flat_map(|run| {
                         let line = (run.y, run.size * text_raster::LINE_HEIGHT);
                         board::hit_ranges(&run.text, &query).into_iter().map(move |_| line)

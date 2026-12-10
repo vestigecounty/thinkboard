@@ -167,6 +167,8 @@ impl App {
             ),
             images: &self.images.handles,
             notes: &self.notes,
+            embeds: &self.embeds.notes,
+            hole: self.hole(),
             clusters: &self.clusters.list,
             cluster_links: &self.clusters.links,
             cluster_snapshots: &self.clusters.snapshots,
@@ -397,7 +399,7 @@ impl App {
         iced_graphics::text::editor::set_editor_centered(b.centered);
 
         let key_binding = match editing.target {
-            super::edit::EditTarget::Body => editor_key_binding,
+            super::edit::EditTarget::Body | super::edit::EditTarget::Note { .. } => editor_key_binding,
             super::edit::EditTarget::Label => caption_key_binding,
         };
         let editor = text_editor(&editing.content)

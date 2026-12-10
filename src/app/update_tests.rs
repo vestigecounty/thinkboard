@@ -35,6 +35,36 @@ fn send(app: &mut App, message: Message) {
     let _ = app.update(message);
 }
 
+/// Runs `task` as far as it goes without waiting on anything — reading files,
+/// walking a folder — and returns the messages it came to. What waits (an
+/// upload, a timer) is dropped, as [`send`] drops everything.
+pub(super) fn finish(task: Task<Message>) -> Vec<Message> {
+    use iced::futures::StreamExt;
+    let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+        return Vec::new();
+    };
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut messages = Vec::new();
+    let mut waits = 0;
+    loop {
+        match stream.poll_next_unpin(&mut context) {
+            std::task::Poll::Ready(Some(action)) => {
+                waits = 0;
+                if let iced_runtime::Action::Output(message) = action {
+                    messages.push(message);
+                }
+            }
+            std::task::Poll::Ready(None) => break,
+            // Every task yields once before it starts (`Task::stream`), and
+            // one waiting on something gets no further however often it's
+            // asked.
+            std::task::Poll::Pending if waits < 8 => waits += 1,
+            std::task::Poll::Pending => break,
+        }
+    }
+    messages
+}
+
 /// Types into the open editor along the real path a keystroke takes.
 fn type_text(app: &mut App, text: &str) {
     send(
@@ -339,6 +369,27 @@ fn a_resize_is_one_undo_step() {
     send(&mut app, Message::Undo);
     assert_eq!((app.nodes[0].width, app.nodes[0].height), (200.0, 100.0));
     assert!(!app.history.can_undo());
+}
+
+#[test]
+fn only_a_picture_keeps_its_shape_when_resized() {
+    use thinkboard_core::fixtures::node;
+    let file = |id: &str, path: &str| CanvasNode { kind: "file".to_owned(), text: None, file: Some(path.to_owned()), width: 300.0, height: 200.0, ..node(id) };
+    let mut group = CanvasNode { kind: "group".to_owned(), text: None, width: 300.0, height: 200.0, ..node("group") };
+    group.x = 2000.0;
+    let mut app = app_with(vec![file("note", "Plans.md"), file("photo", "photo.png"), file("pdf", "report.pdf"), group], Vec::new());
+    // Dragged taller and no wider, from each card's own top-left.
+    let resize = |app: &mut App, index: usize| {
+        let anchor = Point::new(app.nodes[index].x, app.nodes[index].y);
+        send(app, Message::ResizeNode { index, anchor, cursor: Point::new(anchor.x + 300.0, anchor.y + 500.0) });
+        send(app, Message::ResizeEnd);
+        (app.nodes[index].width, app.nodes[index].height)
+    };
+    assert_eq!(resize(&mut app, 0), (300.0, 500.0), "a note card goes where it's dragged");
+    assert_eq!(resize(&mut app, 2), (300.0, 500.0), "and a file's");
+    assert_eq!(resize(&mut app, 3), (300.0, 500.0), "and a frame");
+    let (width, height) = resize(&mut app, 1);
+    assert!((width / height - 1.5).abs() < 0.01, "a picture keeps its shape: {width}×{height}");
 }
 
 #[test]
@@ -1368,8 +1419,8 @@ fn long_node(word: &str) -> CanvasNode {
 /// the card out, scroll and all.
 fn drawn_at(app: &App, index: usize, word: &str) -> Point {
     let node = &app.nodes[index];
-    let scroll = board::scrolls(&app.config, node)
-        .then(|| board::scroll_offset(&app.config, &app.theme, &app.node_scroll, node));
+    let scroll = board::scrolls(&app.config, &app.theme, app.laid_text(node), node)
+        .then(|| board::scroll_offset(&app.config, &app.theme, app.laid_text(node), &app.node_scroll, node));
     let frame = board::text_frame(arrange::node_world_rect(node), scroll, 1.0);
     let text = node.text.as_deref().unwrap();
     text_raster::with_markdown_layout(
@@ -1468,7 +1519,7 @@ fn a_cards_scroll_steps_add_up_and_stop_at_its_ends() {
     let long = "A line of the guide, long enough to need a scroll.\n\n".repeat(40);
     let mut app = app_with(vec![CanvasNode { height: 300.0, ..text_node("guide", &long) }], Vec::new());
     app.config.card_scrollbars = true;
-    let scroll = |app: &App| board::scroll_offset(&app.config, &app.theme, &app.node_scroll, &app.nodes[0]);
+    let scroll = |app: &App| board::scroll_offset(&app.config, &app.theme, app.laid_text(&app.nodes[0]), &app.node_scroll, &app.nodes[0]);
     let by = |by: f32| Message::ScrollNodeBy { id: "guide".to_owned(), by };
     // Two from one batch, each worked out before the other landed: both count.
     send(&mut app, by(50.0));
@@ -3864,6 +3915,269 @@ fn files_copied_in_a_file_manager_are_pasted_as_themselves() {
     let _ = std::fs::remove_dir_all(&vault);
     let _ = std::fs::remove_dir_all(&elsewhere);
     let _ = std::fs::remove_dir_all(folder);
+}
+
+// --- Obsidian embeds ---
+
+/// A board in a vault of its own, holding `nodes`, with `notes` written into
+/// the vault at their vault-relative paths.
+fn vault_app(name: &str, nodes: Vec<CanvasNode>, notes: &[(&str, &str)]) -> (App, PathBuf) {
+    let (mut app, path) = file_app(name, nodes);
+    let vault = path.parent().unwrap().to_path_buf();
+    app.base_path = vault.clone();
+    for (note, text) in notes {
+        let file = vault.join(note);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+    (app, vault)
+}
+
+/// What card `index` draws from the notes it embeds, as it lays them out.
+fn embedded_text(app: &App, index: usize) -> String {
+    let node = &app.nodes[index];
+    let text = text_raster::CardText::new(node.text.as_deref().unwrap_or_default(), &app.embeds.notes);
+    let wrap = text_raster::card_text_wrap(node.width);
+    text_raster::with_markdown_layout(text, node.width, node.height, wrap, FONT_SIZE, app.theme, false, |runs| {
+        runs.iter().filter(|run| run.embed > 0).map(|run| run.text.as_str()).collect::<Vec<_>>().join(" ")
+    })
+}
+
+const DAY: &str = "---\ntags: daily\n---\n# Thursday\n\n- call Ana\n- book the tram\n- buy pastéis\n- pack";
+
+#[test]
+fn a_note_embedded_in_an_edit_is_drawn_in_the_card_which_grows_to_it() {
+    let (mut app, vault) = vault_app("embed-edit", vec![text_node("a", "Morning")], &[("Daily/2026-12-10.md", DAY)]);
+    let before = app.nodes[0].height;
+
+    send(&mut app, Message::StartEditing { index: 0, at: None });
+    caret_to_end(&mut app);
+    type_text(&mut app, "\n\n![[2026-12-10]]");
+    send(&mut app, Message::FinishEditing);
+    // Until the note's read, it's a link — and the card's sized for one line.
+    assert_eq!(embedded_text(&app, 0), "");
+    app.read_embeds_now();
+
+    // The note, found in its folder by its name, without its front matter.
+    let drawn = embedded_text(&app, 0);
+    assert!(drawn.contains("Thursday") && drawn.contains("call Ana") && drawn.contains("pack"), "{drawn:?}");
+    assert!(!drawn.contains("tags"), "{drawn:?}");
+    // And the card grew to show it, rather than scroll a line at a time.
+    let node = &app.nodes[0];
+    assert!(node.height > before, "{before} → {}", node.height);
+    assert!(!board::scrolls(&app.config, &app.theme, app.laid_text(node), node));
+    // The note is watched, where it is.
+    assert!(app.watched_notes().contains(&vault.join("Daily/2026-12-10.md")));
+    let _ = std::fs::remove_dir_all(&vault);
+}
+
+#[test]
+fn a_note_changed_on_disk_is_drawn_as_it_now_is() {
+    let card = CanvasNode { height: 400.0, ..text_node("a", "![[Plans]]") };
+    let (mut app, vault) = vault_app("embed-changed", vec![card], &[("Plans.md", "Lisbon")]);
+    app.read_embeds_now();
+    assert_eq!(embedded_text(&app, 0), "Plans Lisbon");
+    let key = |app: &App| app.embeds.notes.fingerprint("![[Plans]]");
+    let was = key(&app);
+
+    std::fs::write(vault.join("Plans.md"), "Porto").unwrap();
+    send(&mut app, Message::NotesChanged);
+    app.read_embeds_now();
+    assert_eq!(embedded_text(&app, 0), "Plans Porto");
+    // A new key, so nothing laid out or baked from the old note is drawn.
+    assert_ne!(key(&app), was);
+    let _ = std::fs::remove_dir_all(&vault);
+}
+
+#[test]
+fn a_note_not_in_the_vault_says_so_until_its_made() {
+    let card = CanvasNode { height: 400.0, ..text_node("a", "![[2026-12-11]]") };
+    let (mut app, vault) = vault_app("embed-missing", vec![card], &[]);
+    app.read_embeds_now();
+    assert_eq!(embedded_text(&app, 0), "2026-12-11 isn't in the vault yet");
+    // Where Obsidian would make it is watched for it.
+    assert!(app.watched_notes().contains(&vault.join("2026-12-11.md")));
+
+    std::fs::write(vault.join("2026-12-11.md"), "Friday").unwrap();
+    send(&mut app, Message::NotesChanged);
+    app.read_embeds_now();
+    assert_eq!(embedded_text(&app, 0), "2026-12-11 Friday");
+    let _ = std::fs::remove_dir_all(&vault);
+}
+
+#[test]
+fn a_card_opened_with_a_long_note_keeps_its_size_and_scrolls() {
+    let long = (1..=60).map(|n| format!("- item {n}")).collect::<Vec<_>>().join("\n");
+    let (mut app, vault) = vault_app("embed-long", vec![text_node("a", "![[Long]]")], &[("Long.md", &long)]);
+    app.read_embeds_now();
+    let node = &app.nodes[0];
+    // Opening a board isn't changing it: the card is as the file has it.
+    assert_eq!((node.width, node.height), (200.0, 100.0));
+    assert!(!app.doc_dirty);
+    assert!(board::scrolls(&app.config, &app.theme, app.laid_text(node), node), "the rest of the note is reachable");
+    let _ = std::fs::remove_dir_all(&vault);
+}
+
+#[test]
+fn a_wikilink_followed_opens_the_note_it_names() {
+    let (mut app, vault) = vault_app("embed-follow", vec![text_node("a", "[[Packing list]]")], &[("Trips/Packing list.md", "- passport")]);
+    for message in finish(app.open_note("Packing list".to_owned())) {
+        send(&mut app, message);
+    }
+    let note = vault.join("Trips/Packing list.md");
+    let opened = crate::platform::OPENED.lock().unwrap().clone();
+    // As a file, or as Obsidian's address for it when the vault is Obsidian's
+    // — which a temporary folder isn't.
+    assert!(opened.iter().any(|target| target == note.as_os_str()), "{opened:?}");
+    // A note that isn't there opens nothing.
+    let count = crate::platform::OPENED.lock().unwrap().len();
+    let _ = finish(app.open_note("Nowhere at all".to_owned()));
+    let after = crate::platform::OPENED.lock().unwrap();
+    assert!(!after[count.min(after.len())..].iter().any(|target| target.to_string_lossy().contains("Nowhere")));
+    let _ = std::fs::remove_dir_all(&vault);
+}
+
+#[test]
+fn a_double_click_in_an_embedded_note_puts_the_caret_after_its_embed() {
+    let card = CanvasNode { width: 300.0, height: 400.0, ..text_node("a", "Before\n\n![[Plans]]\n\nAfter") };
+    let (mut app, vault) = vault_app("embed-caret", vec![card], &[("Plans.md", "Lisbon\n\nPorto")]);
+    app.read_embeds_now();
+    // Where "Porto" is drawn, inside the note.
+    let node = &app.nodes[0];
+    let text = text_raster::CardText::new(node.text.as_deref().unwrap(), &app.embeds.notes);
+    let wrap = text_raster::card_text_wrap(node.width);
+    let frame = board::text_frame(arrange::node_world_rect(node), None, 1.0);
+    let at = text_raster::with_markdown_layout(text, frame.width, frame.height, wrap, FONT_SIZE, app.theme, app.config.center_card_text, |runs| {
+        let run = runs.iter().find(|run| run.text.contains("Porto")).expect("Porto is drawn");
+        Point::new(frame.x + run.x + 2.0, frame.y + run.y + 2.0)
+    });
+    let position = app.text_position_at(0, at).expect("a place in the source");
+    // Line 2 is `![[Plans]]`; the caret goes at its end.
+    assert_eq!((position.line, position.column), (2, "![[Plans]]".len()));
+    let _ = std::fs::remove_dir_all(&vault);
+}
+
+/// The world point at the middle of embed `which` as card `index` draws it.
+fn inside_embed(app: &App, index: usize, which: u16) -> Point {
+    let node = &app.nodes[index];
+    let laid = app.laid_text(node);
+    let frame = board::text_frame(arrange::node_world_rect(node), None, 1.0);
+    let wrap = text_raster::card_text_wrap(node.width);
+    let blocks = text_raster::markdown_embeds(laid, frame.width, frame.height, wrap, FONT_SIZE, app.theme, app.config.center_card_text);
+    let (_, block) = blocks.into_iter().find(|(n, _)| *n == which).expect("the embed is drawn");
+    Point::new(frame.x + block.center_x(), frame.y + block.center_y())
+}
+
+const PLANS: &str = "---\ntags: trip\n---\n# Trip\n\n## Lisbon\n\ntram\n\n## Porto\n\nwine\n";
+
+#[test]
+fn a_note_card_is_edited_into_its_note_keeping_its_front_matter() {
+    let card = CanvasNode { kind: "file".to_owned(), text: None, file: Some("Plans.md".to_owned()), width: 300.0, height: 300.0, ..thinkboard_core::fixtures::node("plans") };
+    let (mut app, vault) = vault_app("note-card-edit", vec![card], &[("Plans.md", PLANS)]);
+    send(&mut app, Message::StartEditing { index: 0, at: Some(Point::new(150.0, 150.0)) });
+    let editing = app.editing.as_ref().expect("editing the note");
+    assert_eq!(editing.target, edit::EditTarget::Note { embed: None });
+    // The body, without the front matter or the end's break.
+    assert_eq!(editing.content.text().trim_end(), "# Trip\n\n## Lisbon\n\ntram\n\n## Porto\n\nwine");
+    assert!(app.editor_box(0).is_some());
+
+    caret_to_end(&mut app);
+    type_text(&mut app, " from the Douro");
+    send(&mut app, Message::FinishEditing);
+    assert_eq!(
+        std::fs::read_to_string(vault.join("Plans.md")).unwrap(),
+        "---\ntags: trip\n---\n# Trip\n\n## Lisbon\n\ntram\n\n## Porto\n\nwine from the Douro\n"
+    );
+    // The card shows it, and the board itself is as it was.
+    assert!(app.notes.get("plans").is_some_and(|note| note.ends_with("from the Douro\n")));
+    assert!(!app.doc_dirty);
+    let _ = std::fs::remove_dir_all(&vault);
+}
+
+#[test]
+fn an_embed_double_clicked_is_edited_where_its_drawn_and_only_its_section_written() {
+    let card = CanvasNode { width: 320.0, height: 400.0, ..text_node("a", "Before\n\n![[Plans#Lisbon]]\n\nAfter") };
+    let (mut app, vault) = vault_app("embed-edit-in-place", vec![card], &[("Plans.md", PLANS)]);
+    app.read_embeds_now();
+    let at = inside_embed(&app, 0, 0);
+    send(&mut app, Message::StartEditing { index: 0, at: Some(at) });
+    let editing = app.editing.as_ref().expect("editing");
+    assert_eq!(editing.target, edit::EditTarget::Note { embed: Some(0) });
+    assert_eq!(editing.content.text().trim_end(), "## Lisbon\n\ntram");
+    // The card holds room for the editor, which sits in it, inside the card.
+    let (index, embed, room) = app.hole().expect("room held for the editor");
+    assert_eq!((index, embed), (0, 0));
+    let editor = app.editor_box(0).expect("an editor box");
+    let card = app.camera.rect_to_screen(arrange::node_world_rect(&app.nodes[0]));
+    assert!(editor.origin.y >= card.y && editor.origin.y + editor.height <= card.y + card.height + 0.5);
+    assert!((editor.height - room * app.camera.zoom).abs() < 0.5);
+
+    caret_to_end(&mut app);
+    type_text(&mut app, "\nand the 15 to Belém");
+    // Grown with what's typed.
+    assert!(app.hole().unwrap().2 > room);
+    send(&mut app, Message::FinishEditing);
+    // Only the section changed, the card's text not at all.
+    assert_eq!(
+        std::fs::read_to_string(vault.join("Plans.md")).unwrap(),
+        "---\ntags: trip\n---\n# Trip\n\n## Lisbon\n\ntram\nand the 15 to Belém\n\n## Porto\n\nwine\n"
+    );
+    assert_eq!(app.nodes[0].text.as_deref(), Some("Before\n\n![[Plans#Lisbon]]\n\nAfter"));
+    app.read_embeds_now();
+    assert!(embedded_text(&app, 0).contains("and the 15 to Belém"));
+    let _ = std::fs::remove_dir_all(&vault);
+}
+
+#[test]
+fn a_double_click_beside_an_embed_edits_the_cards_own_text() {
+    let card = CanvasNode { width: 320.0, height: 400.0, ..text_node("a", "Before\n\n![[Plans]]\n\nAfter") };
+    let (mut app, vault) = vault_app("embed-beside", vec![card], &[("Plans.md", PLANS)]);
+    app.read_embeds_now();
+    let (x, y) = (app.nodes[0].x, app.nodes[0].y);
+    send(&mut app, Message::StartEditing { index: 0, at: Some(Point::new(x + 30.0, y + 8.0)) });
+    assert_eq!(app.editing.as_ref().map(|e| e.target), Some(edit::EditTarget::Body));
+    let _ = std::fs::remove_dir_all(&vault);
+}
+
+#[test]
+fn a_note_edited_on_the_board_and_elsewhere_keeps_both() {
+    let card = CanvasNode { width: 320.0, height: 400.0, ..text_node("a", "![[Plans#Lisbon]]") };
+    let (mut app, vault) = vault_app("embed-both", vec![card], &[("Plans.md", PLANS)]);
+    app.read_embeds_now();
+    let at = inside_embed(&app, 0, 0);
+    send(&mut app, Message::StartEditing { index: 0, at: Some(at) });
+
+    // Changed there before anything's typed here: the editor follows it.
+    std::fs::write(vault.join("Plans.md"), PLANS.replace("tram", "tram 28")).unwrap();
+    send(&mut app, Message::NotesChanged);
+    assert_eq!(app.editing.as_ref().unwrap().content.text().trim_end(), "## Lisbon\n\ntram 28");
+
+    // Typed here, then another part changed there: both are kept.
+    caret_to_end(&mut app);
+    type_text(&mut app, " early");
+    std::fs::write(vault.join("Plans.md"), PLANS.replace("tram", "tram 28").replace("wine", "port wine")).unwrap();
+    send(&mut app, Message::NotesChanged);
+    assert!(app.editing.as_ref().unwrap().content.text().contains("early"), "what's typed stays");
+    send(&mut app, Message::FinishEditing);
+    let written = std::fs::read_to_string(vault.join("Plans.md")).unwrap();
+    assert!(written.contains("tram 28 early") && written.contains("port wine"), "{written:?}");
+    let _ = std::fs::remove_dir_all(&vault);
+}
+
+#[test]
+fn a_note_being_edited_is_saved_once_typing_pauses() {
+    let card = CanvasNode { kind: "file".to_owned(), text: None, file: Some("Plans.md".to_owned()), width: 300.0, height: 300.0, ..thinkboard_core::fixtures::node("plans") };
+    let (mut app, vault) = vault_app("note-autosave", vec![card], &[("Plans.md", PLANS)]);
+    app.config.autosave_debounce_ms = 0;
+    send(&mut app, Message::StartEditing { index: 0, at: None });
+    caret_to_end(&mut app);
+    type_text(&mut app, "!");
+    assert!(app.note_unsaved(), "the tick keeps coming for it");
+    send(&mut app, Message::SaveTick);
+    assert!(std::fs::read_to_string(vault.join("Plans.md")).unwrap().contains("wine!"));
+    assert!(!app.note_unsaved());
+    assert!(app.editing.is_some(), "still editing");
+    let _ = std::fs::remove_dir_all(&vault);
 }
 
 // --- Copying cards out ---

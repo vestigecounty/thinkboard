@@ -153,9 +153,15 @@ pub(crate) fn list_item(out: &mut String, indent: &str, body: &str) {
 /// Markdown as HTML, for the apps that paste HTML over plain text: Obsidian
 /// turns it back into Markdown, and a mail or a document keeps its formatting
 /// rather than showing the markers.
+///
+/// Wikilinks stay as they're written. Read as links they'd go out as
+/// `<a href="note">` and `<img src="note">`, and come back from Obsidian as a
+/// Markdown link and a picture of a file that isn't one — not the
+/// `[[note]]` and `![[note]]` that were copied.
 pub fn html(markdown: &str) -> String {
+    let options = markdown::EXTENSIONS.difference(pulldown_cmark::Options::ENABLE_WIKILINKS);
     let mut out = String::new();
-    pulldown_cmark::html::push_html(&mut out, pulldown_cmark::Parser::new_ext(markdown, markdown::EXTENSIONS));
+    pulldown_cmark::html::push_html(&mut out, pulldown_cmark::Parser::new_ext(markdown, options));
     out
 }
 
@@ -490,6 +496,11 @@ mod tests {
     #[test]
     fn html_is_the_markdown_rendered() {
         assert_eq!(html("- **bold**\n- [ ] task"), "<ul>\n<li><strong>bold</strong></li>\n<li><input disabled=\"\" type=\"checkbox\"/>\ntask</li>\n</ul>\n");
+    }
+
+    #[test]
+    fn a_wikilink_goes_out_as_written() {
+        assert_eq!(html("![[2026-12-10]] and [[Ideas|mine]]"), "<p>![[2026-12-10]] and [[Ideas|mine]]</p>\n");
     }
 
     #[test]

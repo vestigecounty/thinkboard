@@ -186,10 +186,11 @@ pub struct Interaction {
     pub(super) snap: Option<SnapAnim>,
     /// Active rubber-band (marquee) selection dragged from empty space.
     pub(super) marquee: Option<Marquee>,
-    /// Link URL under the current press on an already-selected node; opened on
-    /// release if the press didn't turn into a drag. Held here (not on `Kind`,
-    /// which is `Copy`) to keep the owned `String` off the interaction enum.
-    pub(super) link: Option<String>,
+    /// The link under the current press on an already-selected node — a URL,
+    /// or a note a wikilink names; followed on release if the press didn't
+    /// turn into a drag. Held here (not on `Kind`, which is `Copy`) to keep
+    /// the owned `String` off the interaction enum.
+    pub(super) link: Option<Link>,
     /// The task whose box is under the current press on a card, selected or
     /// not; toggled on release if the press didn't turn into a drag.
     pub(super) task: Option<u16>,
@@ -582,7 +583,9 @@ impl Board<'_> {
         match hit {
             Some(index)
                 if is_double_click
-                    && (self.nodes[index].is_text() || self.nodes[index].is_group()) =>
+                    && (self.nodes[index].is_text()
+                        || self.nodes[index].is_group()
+                        || self.nodes[index].node_kind() == NodeKind::Note) =>
             {
                 state.kind = Kind::Idle;
                 // Pass the click's world position so the caret lands under
@@ -619,7 +622,7 @@ impl Board<'_> {
                 // is the link.
                 state.link = self.selected.contains(&index).then(|| {
                     match node.node_kind() {
-                        NodeKind::Link => node.url().map(str::to_owned),
+                        NodeKind::Link => node.url().map(|url| Link::Url(url.to_owned())),
                         _ => self.link_at(index, position),
                     }
                 }).flatten();
@@ -753,7 +756,8 @@ impl Board<'_> {
             let open = state.link.take().filter(|_| !moved);
             let task = state.task.take().filter(|_| !moved);
             Some(match (open, task) {
-                (Some(url), _) => canvas::Action::publish(Message::OpenUrl(url)).and_capture(),
+                (Some(Link::Url(url)), _) => canvas::Action::publish(Message::OpenUrl(url)).and_capture(),
+                (Some(Link::Note(note)), _) => canvas::Action::publish(Message::OpenNote(note)).and_capture(),
                 (None, Some(task)) => {
                     canvas::Action::publish(Message::ToggleTask { index, task }).and_capture()
                 }
@@ -1102,7 +1106,7 @@ impl Board<'_> {
 
     /// How far a card's text runs past its bottom (world px), 0 when it fits.
     fn card_overflow(&self, node: &CanvasNode) -> f32 {
-        (self.node_content_height(node.text.as_deref().unwrap_or(""), node.width) - node.height).max(0.0)
+        (self.node_content_height(node) - node.height).max(0.0)
     }
 
     /// Topmost node containing the given world point.
@@ -1147,9 +1151,9 @@ impl Board<'_> {
             .map(str::to_owned)
     }
 
-    /// The URL of a link under the screen-space `point` within text node
-    /// `index`, if any.
-    pub(super) fn link_at(&self, index: usize, point: Point) -> Option<String> {
+    /// Where the link under the screen-space `point` within text node `index`
+    /// goes, if there's one there.
+    pub(super) fn link_at(&self, index: usize, point: Point) -> Option<Link> {
         self.run_at(index, point, |run| run.link.clone())
     }
 
@@ -1176,7 +1180,7 @@ impl Board<'_> {
         if !rect.contains(point) {
             return None;
         }
-        let text = node.text.as_deref()?;
+        let text = self.laid_text(node);
         let zoom = self.camera.zoom;
         let wrap = crate::text_raster::card_text_wrap(node.width);
         // Where the text is drawn — on a scrolled card, not where it would be
@@ -1307,7 +1311,7 @@ impl Board<'_> {
         if !self.scrollable(node) {
             return None;
         }
-        let content = self.node_content_height(node.text.as_deref().unwrap_or(""), node.width);
+        let content = self.node_content_height(node);
         let scroll = self.node_scroll_offset(node);
         let rect = self.node_screen_rect(index, node);
         let (thumb, overflow) =

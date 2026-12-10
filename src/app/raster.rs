@@ -34,6 +34,7 @@ use crate::canvas::text_raster;
 use crate::document::cluster;
 use crate::model::CanvasNode;
 use crate::theme::Theme as ColorTheme;
+use thinkboard_core::embed::Embeds;
 
 /// How long a freshly rasterized text bitmap is drawn invisibly (warming
 /// the GPU upload) before replacing the old one. iced uploads images larger
@@ -204,9 +205,10 @@ fn bitmap_text(node: &CanvasNode) -> &str {
     node.text.as_deref().unwrap_or("(no content)")
 }
 
-/// Whether `snapshot` is `node` as it is now.
-fn depicts(snapshot: &text_raster::Snapshot, node: &CanvasNode) -> bool {
-    snapshot.depicts(bitmap_text(node), node.width, node.height)
+/// Whether `snapshot` is `node` as it is now, with the notes it embeds as
+/// they read now.
+fn depicts(snapshot: &text_raster::Snapshot, node: &CanvasNode, embeds: &Embeds) -> bool {
+    snapshot.depicts(text_raster::CardText::new(bitmap_text(node), embeds), node.width, node.height)
 }
 
 impl App {
@@ -305,7 +307,7 @@ impl App {
             // Of a card changed while it was being made — more of an answer
             // streamed in, a resize. Stretched over it, its lines kept the
             // old card's wrap.
-            if !self.nodes.get(index).is_some_and(|node| depicts(&snapshot, node)) {
+            if !self.nodes.get(index).is_some_and(|node| depicts(&snapshot, node, &self.embeds.notes)) {
                 continue;
             }
             // A node being edited, or holding a search hit, is drawn live — the
@@ -440,12 +442,13 @@ impl App {
 
         self.rasters.pending = true;
         let epoch = self.board_epoch;
+        let embeds = self.embeds.notes.clone();
         Task::perform(
             async move {
                 jobs.into_iter()
                     .filter_map(|(index, text, width, height)| {
                         let snapshot = text_raster::snapshot_markdown(
-                            &text,
+                            text_raster::CardText::new(&text, &embeds),
                             width,
                             height,
                             text_raster::card_text_wrap(width),

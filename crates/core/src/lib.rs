@@ -13,6 +13,7 @@ pub mod ai;
 pub mod chain;
 pub mod cluster;
 pub mod color;
+pub mod embed;
 pub mod fuzzy;
 pub mod history;
 pub mod layout;

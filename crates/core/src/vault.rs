@@ -63,54 +63,18 @@ pub struct Scan {
     pub truncated: bool,
 }
 
-/// Every `.canvas` file under `root`, most recently modified first.
-///
-/// Skips dot-directories (`.obsidian`, `.trash`, `.git`), which hold Obsidian's
-/// own state rather than boards, and never follows a symlinked directory —
-/// `file_type` reports the link itself, so a vault containing a link back to an
-/// ancestor can't send the walk round in circles.
+/// Every `.canvas` file under `root`, most recently modified first — skipping
+/// what [`walk`] skips.
 pub fn scan(root: &Path) -> Scan {
     let mut entries = Vec::new();
-    let mut truncated = false;
-    // (directory, depth below the root)
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
-
-    while let Some((dir, depth)) = stack.pop() {
-        let Ok(listing) = std::fs::read_dir(&dir) else {
-            continue; // unreadable (permissions, a stale mount) — skip it
-        };
-        for entry in listing.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with('.') {
-                continue;
-            }
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if kind.is_dir() {
-                // The child sits at `depth + 1`, which must still be within
-                // the limit.
-                if depth < MAX_DEPTH {
-                    stack.push((entry.path(), depth + 1));
-                }
-            } else if is_canvas(&name) {
-                if entries.len() >= MAX_ENTRIES {
-                    truncated = true;
-                    break;
-                }
-                let path = entry.path();
-                let Some(relative) = relative_to(root, &path) else {
-                    continue;
-                };
-                let modified = entry.metadata().ok().and_then(|meta| meta.modified().ok());
-                entries.push(CanvasEntry { path, relative, modified });
-            }
+    let truncated = walk(root, is_canvas, |entry, relative| {
+        if entries.len() >= MAX_ENTRIES {
+            return false;
         }
-        if truncated {
-            break;
-        }
-    }
+        let modified = entry.metadata().ok().and_then(|meta| meta.modified().ok());
+        entries.push(CanvasEntry { path: entry.path(), relative, modified });
+        true
+    });
 
     // Newest first, then by path so equal timestamps keep a stable order rather
     // than whatever the directory happened to yield.
@@ -158,6 +122,55 @@ pub fn active_theme(root: &Path) -> Option<PathBuf> {
 /// chose deliberately should not be taken away from them.
 pub fn is_vault_theme(path: &Path, vault: &Path) -> bool {
     path.starts_with(vault.join(".obsidian").join("themes"))
+}
+
+/// Walks the files under `root` that `accept` takes by name, handing each to
+/// `found` with its vault-relative path, until `found` says it has enough —
+/// in which case it returns true, the walk cut short.
+///
+/// Skips dot-directories (`.obsidian`, `.trash`, `.git`), which hold Obsidian's
+/// own state rather than anything of the user's, and never follows a
+/// symlinked directory — `file_type` reports the link itself, so a vault
+/// containing a link back to an ancestor can't send the walk round in circles.
+/// Shared by the boards ([`scan`]) and the notes (`embed::NoteIndex`), which
+/// have to agree on what's in the vault.
+pub(crate) fn walk(
+    root: &Path,
+    accept: impl Fn(&str) -> bool,
+    mut found: impl FnMut(&std::fs::DirEntry, String) -> bool,
+) -> bool {
+    // (directory, depth below the root)
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(listing) = std::fs::read_dir(&dir) else {
+            continue; // unreadable (permissions, a stale mount) — skip it
+        };
+        for entry in listing.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                // The child sits at `depth + 1`, which must still be within
+                // the limit.
+                if depth < MAX_DEPTH {
+                    stack.push((entry.path(), depth + 1));
+                }
+            } else if accept(&name) {
+                let Some(relative) = relative_to(root, &entry.path()) else {
+                    continue;
+                };
+                if !found(&entry, relative) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Whether a file name is a canvas we can open (case-insensitive, like the

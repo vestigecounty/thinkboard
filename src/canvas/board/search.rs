@@ -176,7 +176,7 @@ impl Board<'_> {
         &self,
         frame: &mut Frame,
         rect: Rectangle,
-        text: &str,
+        text: crate::text_raster::CardText,
         font_size: f32,
         wrap_width: f32,
         alpha: f32,
@@ -197,8 +197,10 @@ impl Board<'_> {
             |runs| {
                 // Counted across the node's runs, in reading order, so the
                 // ordinal means the same thing on both sides.
+                // Of the card's own text only, which is what the find bar
+                // searched: an embedded note's words aren't its matches.
                 let mut ordinal = 0;
-                for run in runs {
+                for run in runs.iter().filter(|run| run.embed == 0) {
                     for hit in self.match_hits(run, query) {
                         self.fill_hit(frame, rect, run, &hit, current == Some(ordinal), alpha);
                         ordinal += 1;

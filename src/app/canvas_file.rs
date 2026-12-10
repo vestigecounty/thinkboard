@@ -215,7 +215,7 @@ const MAX_NOTE_BYTES: usize = 64 * 1024;
 
 /// Reads a Markdown note, truncated to [`MAX_NOTE_BYTES`] on a char boundary.
 /// `None` if it isn't a readable file (missing, a directory, not UTF-8).
-fn read_note(path: &FsPath) -> Option<String> {
+pub(super) fn read_note(path: &FsPath) -> Option<String> {
     let mut text = std::fs::read_to_string(path).ok()?;
     if text.len() > MAX_NOTE_BYTES {
         let end = (0..=MAX_NOTE_BYTES).rev().find(|&i| text.is_char_boundary(i))?;
@@ -227,16 +227,11 @@ fn read_note(path: &FsPath) -> Option<String> {
 }
 
 /// The note body with a leading `---`-delimited YAML front-matter block
-/// removed. Text that doesn't open with one is returned unchanged.
+/// removed. Text that doesn't open with one is returned unchanged. Found as an
+/// edit of the note finds it (`embed::front_matter_len`), so what's drawn is
+/// what's edited.
 fn strip_front_matter(text: &str) -> &str {
-    let Some(rest) = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n")) else {
-        return text;
-    };
-    let Some(end) = rest.find("\n---") else {
-        return text;
-    };
-    let after = &rest[end + "\n---".len()..];
-    after.trim_start_matches(['\r', '\n'])
+    &text[thinkboard_core::embed::front_matter_len(text)..]
 }
 
 /// The vault root that a canvas's image `file` paths resolve against. Obsidian
@@ -341,6 +336,9 @@ impl App {
     /// first with anything written there that hasn't been taken in, as an
     /// autosave is.
     fn flush(&mut self) {
+        // A note being edited on the board is written first: it's a file of
+        // its own, which the board being left or the app quitting won't.
+        self.save_note(true);
         if self.disk_changed() {
             // Its task only refreshes bitmaps, which a board being left
             // won't draw.
@@ -486,6 +484,7 @@ impl App {
             Some(index) => self.visits.step_to(index),
             None => self.visits.visit(&self.canvas_path),
         }
+        let was_in = self.base_path.clone();
         self.base_path = vault_root(
             &self.canvas_path,
             &document,
@@ -495,6 +494,7 @@ impl App {
         self.scratch = false;
 
         self.adopt_document(document);
+        self.embeds_for_new_board(self.base_path == was_in);
         // A different board entirely: also drop the editor and the history,
         // and reframe the camera on the new content.
         self.editing = None;
@@ -709,6 +709,7 @@ impl App {
         self.doc_extra = document.extra;
         self.sync_images();
         self.notes = self.load_notes(&self.nodes);
+        self.want_embeds();
         match editing {
             Some(Some(index)) => {
                 if let Some(editing) = &mut self.editing {

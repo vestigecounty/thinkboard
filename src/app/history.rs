@@ -167,6 +167,7 @@ impl App {
         self.edges = edges;
         self.sync_images();
         self.notes = self.load_notes(&self.nodes);
+        self.want_embeds();
         // Re-key the carried bitmaps onto the restored nodes, keeping one only
         // where the node's text and size still match what it depicts.
         self.rasters.text = self

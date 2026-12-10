@@ -39,6 +39,8 @@ use super::markers;
 use crate::document::IntoColor;
 use crate::model::{CanvasEdge, CanvasNode, EdgeEnd, NodeKind};
 use crate::theme::Theme as ColorTheme;
+use crate::text_raster::{CardText, Link};
+use thinkboard_core::embed::Embeds;
 
 mod ai;
 mod cards;
@@ -58,7 +60,7 @@ use search::*;
 // What the rest of the app names through `board::`, where it was before
 // the board was split into these modules.
 pub use ai::{AiFlow, Ghost, SPENT_FADE, Spent};
-pub use cards::{content_height, scroll_offset, scrolls, text_frame};
+pub use cards::{content_height, note_body_offset, scroll_offset, scrolls, text_frame};
 pub(crate) use cards::{GROUP_LABEL_PAD, GROUP_LABEL_SIZE, group_header};
 pub use clusters::cluster_opacity;
 pub use input::{Interaction, SHOW_SWITCHER_AFTER, uses_command};
@@ -135,6 +137,15 @@ pub struct Board<'a> {
     /// Body text of the file nodes that embed a Markdown note, keyed by node id.
     /// Absent when the note couldn't be read; the card then shows just its title.
     pub notes: &'a HashMap<String, String>,
+    /// What the text cards' `![[…]]` embeds read as, which their text is laid
+    /// out with (`text_raster::CardText`).
+    pub embeds: &'a Embeds,
+    /// The embed being edited where it's drawn, on the card being edited
+    /// (`editing`): that card's index, the embed's number in it
+    /// (`markdown::Span::embedded`), and the height (world px) its editor
+    /// takes. The card is drawn as ever, with that much room held there for
+    /// the editor to sit in.
+    pub hole: Option<(usize, u16, f32)>,
     pub clusters: &'a [crate::cluster::Cluster],
     pub cluster_links: &'a [crate::cluster::ClusterLink],
     pub cluster_snapshots: &'a HashMap<usize, crate::text_raster::Snapshot>,
@@ -621,7 +632,7 @@ impl Stacked<Message> for Board<'_> {
             // the scroll it reads is only settled once the editor has laid out
             // — which happens after `view` built this widget, but before it
             // draws.
-            if let Some(index) = self.editing {
+            if let Some(index) = self.editing.filter(|_| self.hole.is_none()) {
                 self.draw_editing_thumb(&mut overlay, index);
             }
 

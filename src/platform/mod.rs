@@ -325,13 +325,39 @@ pub fn open_url(url: &str) {
     if !allowed {
         return;
     }
+    open_found(url);
+}
+
+/// Opens what the app itself found, where the system opens such a thing: a
+/// note's path, or Obsidian's own address for it (`obsidian::open_uri`). Not
+/// for anything a card's text says — that's [`open_url`], whose allow-list is
+/// the guard this goes without.
+pub fn open_found(target: impl AsRef<std::ffi::OsStr>) {
+    let target = target.as_ref();
+    // Under test it's written down instead: followed for real, a test's link
+    // would open whatever the developer has for it.
+    #[cfg(test)]
+    {
+        OPENED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(target.to_owned());
+    }
+    #[cfg(not(test))]
+    launch(target);
+}
+
+/// What tests have opened through [`open_found`], in order. Shared by every
+/// test in the binary, so one looks for its own rather than at the whole.
+#[cfg(test)]
+pub static OPENED: std::sync::Mutex<Vec<std::ffi::OsString>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(not(test))]
+fn launch(target: &std::ffi::OsStr) {
     #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).spawn();
+    let _ = std::process::Command::new("open").arg(target).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    let _ = std::process::Command::new("xdg-open").arg(target).spawn();
     #[cfg(windows)]
     let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
+        .args([std::ffi::OsStr::new("/C"), "start".as_ref(), "".as_ref(), target])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
 }

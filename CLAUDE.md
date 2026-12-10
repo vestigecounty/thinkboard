@@ -125,6 +125,7 @@ rasterizer) stays desktop-side.
 | `history` | document undo/redo snapshots and the deletions that record them |
 | `raster` | text bitmaps and semantic-zoom clusters (both computed off-thread) |
 | `images` | image cards' pictures, decoded at the size they're shown at, within a memory budget |
+| `embeds` | the notes the cards' `![[…]]` embed: reading them, keeping them current, following a `[[link]]` |
 | `ai` / `ghosts` | streamed answers; Copilot-style suggestion cards (shelved — nothing offers them; `ghosts::OFFERED`) |
 | `canvas_file` | opening, autosaving, merging outside changes into the `.canvas` file; vault roots |
 | `picker` | the panel shell shared by the palette, vault browser and the pickers |
@@ -1157,7 +1158,7 @@ against 39. And Mermaid does **not** avoid nodes: dagre has no collision test in
 it anywhere, and gets away with that because it owns the positions and reserves
 gaps with dummy nodes. Ours come from the file.
 
-## Obsidian compatibility## Obsidian compatibility
+## Obsidian compatibility
 
 `.canvas` files are Obsidian's, and round-tripping must not damage them:
 
@@ -1242,10 +1243,86 @@ gaps with dummy nodes. Ours come from the file.
   answer about a frame must land beside it, because inside it would become one
   of its members and be fed back into the next question about that frame.
 - **Card alignment follows what the card is.** A note or attachment is a
-  document: top-left under a muted file-name header and a hairline rule. A link
-  is a single label: host and URL centred in the card. Text nodes centre or
-  left-align per `center_card_text`. Keep new kinds consistent with whichever
-  of the two they resemble.
+  document: from the top, under a muted file-name header and a hairline rule.
+  A link is a single label: host and URL centred in the card. Text centres or
+  left-aligns per `center_card_text` — a text card's, a note card's note, a
+  note embedded in either — by one rule, with nothing richer than plain
+  paragraphs centred and lists and code always read from the left
+  (`markdown::is_simple`, `line_alignments`). Keep new kinds consistent with
+  whichever of the two they resemble, and add no rule of their own.
+
+## Embeds and wikilinks
+
+**`![[note]]` in a card draws the note there, as Obsidian does**
+(`core::embed`, `app::embeds`), and `[[note]]` is a link to it. A wikilink
+names a note by its name and leaves finding it to the app, so the vault's
+notes are walked — off the main thread, by the board walk's rules
+(`embed::NoteIndex`, `vault::walk`) — and a target found by Obsidian's rule
+(`embed::resolve`): a path from the root, then from the board's folder, then
+as the end of a longer one; a bare name anywhere, the one beside the board
+first, then the one nearest the root. Followed, a link opens in Obsidian
+(`obsidian://open?path=`) when the vault is in its registry, and otherwise in
+whatever opens a `.md` here.
+
+- **Read ahead, never while drawing.** The notes are read in the background
+  into one table for the board (`Embeds`), which the parser takes
+  (`markdown::parse_with`) and which goes with a card's text through
+  `text_raster` as `CardText`. Every cache keyed by a card's text — the
+  layout, the measurement, a bitmap's `depicts` — takes the table's
+  fingerprint beside it, so a note changed on disk is a new key rather than
+  a stale bitmap. Until the read lands, an embed draws as its link.
+- **An embedded note is a document of its own**, parsed apart and spliced in a
+  level deeper (`Span::embed`), so a fence it leaves open can't swallow the
+  card; its tables are numbered after the card's. It's laid out as a block,
+  as a table is (`Block::Embed`): in a column `EMBED_INDENT` narrower, beside
+  a bar in the accent. A quote inside one stands its bar left of its own
+  block, not the card's (`TextRun::left`). Nested embeds go `MAX_DEPTH` deep;
+  a note that would embed itself is its link. A note embedded whole is
+  headed with its name, as Obsidian heads it (its inline title, set as a
+  third-level heading — as a first, it was too big for a card) — but not a
+  section, which starts with its own heading, nor
+  a note whose first heading is its name, which would say it twice
+  (`embed::first_heading_is`, which a note card's header asks too).
+- **Kept current without watching the vault.** The files the board shows —
+  its embedded notes, its note cards, and where a missing embed's note would
+  be made, at the vault's root — are watched (`sync::watch_notes`), and the
+  vault is walked again whenever the cards' embeds may have changed and on
+  every summon: today's daily note, made since the board opened, appears.
+  What changes the cards from somewhere with no task to hand back says so
+  (`want_embeds`), and `App::update` — a thin wrapper round `dispatch` —
+  starts the one read.
+- **Opening a board isn't changing it.** A card sized in Obsidian keeps its
+  size, and scrolls when its note is longer (`board::scrolls`). Only a card
+  whose embeds an edit changed grows to its note when the read lands
+  (`Embedded::grow`): sized as the edit ended, it had only a link to fit,
+  and stayed a line tall.
+- **An embedded note is aligned as it would be on a card of its own**: by
+  the same rule, by its own text (`Span::simple`), its title with it. An
+  embed is passed over when the text around it is judged (`is_simple`), so
+  that text stays as centred as it was; counted, one `![[…]]` took the
+  centring from the whole card.
+- **A note is edited where it's drawn.** A double-click in an embedded note
+  edits the note — its section, for `note#Heading` — in room the card holds
+  for the editor (`CardText::hole`: the embed's block laid out empty, as
+  tall as the note's source up to the card, past which the editor scrolls
+  itself), and a note card's note is edited over its body. `NoteEdit` writes
+  it to its file — never into the board, and outside the board's undo — once
+  typing pauses and as the edit ends, its front matter untouched and the
+  rest of the note as the file now has it: a change there to another part
+  is kept, to the same part ours wins, and one before anything's typed here
+  is followed. A card that showed all of its note shows all of it after, and
+  is never shrunk for it.
+- **Only the card's own text is searched, traced back and ticked.** The find
+  bar's hits and a double-click's caret skip an embedded note's runs — a
+  double-click inside one that can't be edited puts the caret after its
+  `![[…]]` — and its tasks don't tick from the card.
+- **A note card draws what its note embeds**, with its quotes' bars and its
+  tables' rules, before its clip as a text card's are.
+- **Not yet:** a picture embedded (`![[photo.png]]`, which is how Obsidian
+  pastes one) and a block (`#^id`) are drawn as their links, and Ask AI,
+  copying and the find bar read the source. Copied HTML keeps a wikilink as
+  written (`chain::html`): read as a link, it came back from Obsidian as a
+  Markdown one.
 
 ## When the file changes elsewhere
 
@@ -1373,6 +1450,12 @@ Test apps are built as `scratch: true` (suppresses every disk write) and
 `windowed: true` (starts in `Phase::Running`, skipping the entrance animation).
 
 The text rasterizer works headless, so tests may measure and auto-size text.
+
+`send` drops the task a message starts; `finish` runs one as far as it goes
+without waiting on anything — a read, a walk — past the yield every
+`Task::stream` begins with, which is what `App::read_embeds_now` does. Under
+test `platform::open_found` writes down what it would open
+(`platform::OPENED`) rather than open it on the developer's machine.
 
 ## Looking at the UI: the tour
 

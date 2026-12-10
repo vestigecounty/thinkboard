@@ -134,6 +134,62 @@ pub(super) fn watch_file(path: &PathBuf) -> iced::futures::stream::BoxStream<'st
     .boxed()
 }
 
+/// Watches the notes a board shows (`App::watched_notes`) for changes — each
+/// file's folder, not recursively, as [`watch_file`] watches the board's, and
+/// never the vault. A file that doesn't exist yet is watched for too, as its
+/// folder is: that's a missing embed's note being made.
+///
+/// Told apart by name alone, whatever their case: the OS may report a path by
+/// another spelling than ours (macOS's `/private/var` for `/var`), and one of
+/// the same name in another watched folder costs only a needless read.
+#[allow(clippy::ptr_arg)] // `Subscription::run_with` hands back the `Vec` it was given, by reference
+pub(super) fn watch_notes(files: &Vec<PathBuf>) -> iced::futures::stream::BoxStream<'static, Message> {
+    use iced::futures::StreamExt;
+    let files = files.clone();
+    iced::stream::channel(4, move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+        use iced::futures::SinkExt;
+        use notify::{RecursiveMode, Watcher};
+
+        let folders: std::collections::BTreeSet<&FsPath> = files.iter().filter_map(|file| file.parent()).collect();
+        let names: std::collections::HashSet<String> = files
+            .iter()
+            .filter_map(|file| file.file_name())
+            .map(|name| name.to_string_lossy().to_lowercase())
+            .collect();
+
+        let (sender, mut receiver) = iced::futures::channel::mpsc::unbounded();
+        let Ok(mut watcher) = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            if let Ok(event) = event {
+                let _ = sender.unbounded_send(event);
+            }
+        }) else {
+            return;
+        };
+        // A folder that's gone just isn't watched; the rest still are.
+        let watching = folders.into_iter().filter(|folder| watcher.watch(folder, RecursiveMode::NonRecursive).is_ok()).count();
+        if watching == 0 {
+            return;
+        }
+
+        let _watcher = watcher;
+        while let Some(event) = receiver.next().await {
+            let ours = event
+                .paths
+                .iter()
+                .filter_map(|path| path.file_name())
+                .any(|name| names.contains(&name.to_string_lossy().to_lowercase()));
+            let relevant = matches!(
+                event.kind,
+                notify::EventKind::Modify(_) | notify::EventKind::Create(_) | notify::EventKind::Remove(_)
+            );
+            if ours && relevant {
+                let _ = output.send(Message::NotesChanged).await;
+            }
+        }
+    })
+    .boxed()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

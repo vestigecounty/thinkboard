@@ -42,6 +42,28 @@ pub(crate) const GROUP_LABEL_PAD: f32 = 10.0;
 /// padding above and below.
 pub(crate) const GROUP_HEADER_HEIGHT: f32 = GROUP_LABEL_SIZE + GROUP_LABEL_PAD * 2.0;
 
+/// The name a note or attachment card is headed with, if it's headed.
+fn note_header(node: &CanvasNode, note: Option<&str>) -> Option<String> {
+    // An attachment is named in full: without its extension nothing said
+    // what kind of file the card stood for.
+    let name = if node.node_kind() == NodeKind::Attachment { file_name(node) } else { node.file_title() };
+    // A note whose first heading is its own name already says it: the
+    // header repeated it, one line above the same words set large.
+    name.filter(|name| !note.is_some_and(|text| thinkboard_core::embed::first_heading_is(text, name)))
+}
+
+/// How far below a note card's top its body starts, on screen at `zoom`:
+/// under its header and the rule, where there's one. Where a note's text is
+/// drawn and where its editor goes, which have to agree.
+pub fn note_body_offset(node: &CanvasNode, note: Option<&str>, zoom: f32) -> f32 {
+    let mut offset = NODE_TEXT_PAD_Y * zoom / 2.0;
+    if note_header(node, note).is_some() {
+        let title_size = (REFERENCE_TITLE_SIZE * zoom).max(MIN_TEXT_PX);
+        offset += title_size * crate::text_raster::LINE_HEIGHT + NODE_TEXT_PAD_Y * zoom / 2.0;
+    }
+    offset
+}
+
 /// Point size (world px) of the file-name header on a note/attachment card.
 /// Smaller than the body so it reads as a label naming the file rather than as
 /// the note's own first line.
@@ -74,11 +96,20 @@ pub(super) fn editing_thumb(
 ///
 /// Either the setting is on, or the card has grown to the auto-size ceiling —
 /// where it stops growing, so without a scrollbar the rest of the card would
-/// simply be unreachable. Public, with [`scroll_offset`] and [`text_frame`],
-/// because the app maps points to text too (a double-click's caret, a find
-/// hit), and a map that disagrees with what's drawn lands on the wrong line.
-pub fn scrolls(config: &crate::config::Config, node: &CanvasNode) -> bool {
-    node.is_text() && (config.card_scrollbars || node.height >= crate::text_raster::MAX_AUTO_HEIGHT - 0.5)
+/// simply be unreachable — or a note it embeds is longer than it is. That's
+/// the usual case for a card sized in Obsidian, or before its note grew, and
+/// the note isn't the card's own text to grow it for: a board opened isn't a
+/// board changed. Public, with [`scroll_offset`] and [`text_frame`], because
+/// the app maps points to text too (a double-click's caret, a find hit), and a
+/// map that disagrees with what's drawn lands on the wrong line.
+///
+/// `text` is the card's text as it's laid out: its own, with what its embeds
+/// read as (and room for one being edited).
+pub fn scrolls(config: &crate::config::Config, theme: &ColorTheme, text: CardText, node: &CanvasNode) -> bool {
+    node.is_text()
+        && (config.card_scrollbars
+            || node.height >= crate::text_raster::MAX_AUTO_HEIGHT - 0.5
+            || (text.embeds.fingerprint(text.text) != 0 && content_height(text, node.width, theme) > node.height + 0.5))
 }
 
 /// Scrollable content height (world px) of a text node: the rendered text
@@ -86,9 +117,9 @@ pub fn scrolls(config: &crate::config::Config, node: &CanvasNode) -> bool {
 /// vertical padding, split top/bottom. So a node at its fitted (autosized)
 /// height has no overflow, and a scrolled one keeps `NODE_TEXT_PAD_Y / 2`
 /// padding at each end rather than butting the text against the card edge.
-pub fn content_height(text: &str, width: f32, theme: &ColorTheme) -> f32 {
+pub fn content_height<'a>(text: impl Into<CardText<'a>>, width: f32, theme: &ColorTheme) -> f32 {
     let wrap = crate::text_raster::card_text_wrap(width);
-    crate::text_raster::measure_markdown(text.trim(), wrap, FONT_SIZE, theme).1 + NODE_TEXT_PAD_Y
+    crate::text_raster::measure_markdown(text, wrap, FONT_SIZE, theme).1 + NODE_TEXT_PAD_Y
 }
 
 /// A card's scroll offset (world px), clamped to its overflow; 0 for a card
@@ -96,13 +127,14 @@ pub fn content_height(text: &str, width: f32, theme: &ColorTheme) -> f32 {
 pub fn scroll_offset(
     config: &crate::config::Config,
     theme: &ColorTheme,
+    text: CardText,
     node_scroll: &HashMap<String, f32>,
     node: &CanvasNode,
 ) -> f32 {
-    if !scrolls(config, node) {
+    if !scrolls(config, theme, text, node) {
         return 0.0;
     }
-    let content = content_height(node.text.as_deref().unwrap_or(""), node.width, theme);
+    let content = content_height(text, node.width, theme);
     let raw = node_scroll.get(&node.id).copied().unwrap_or(0.0);
     raw.clamp(0.0, (content - node.height).max(0.0))
 }
@@ -179,14 +211,6 @@ pub(super) fn file_kind(node: &CanvasNode) -> String {
         .and_then(|name| name.rsplit_once('.').map(|(_, ext)| ext.to_uppercase()))
         .filter(|ext| !ext.is_empty())
         .map_or_else(|| "File".to_owned(), |ext| format!("{ext} file"))
-}
-
-/// Whether `text`'s first heading, before anything else, is `name`.
-pub(super) fn first_heading_is(text: &str, name: &str) -> bool {
-    text.lines()
-        .find(|line| !line.trim().is_empty())
-        .and_then(|line| line.trim_start().strip_prefix("# "))
-        .is_some_and(|heading| heading.trim().eq_ignore_ascii_case(name.trim()))
 }
 
 /// The cubic bezier path of an edge (screen space).
@@ -268,16 +292,27 @@ impl Board<'_> {
     }
 
     pub(super) fn scrollable(&self, node: &CanvasNode) -> bool {
-        scrolls(self.config, node)
+        scrolls(self.config, self.theme, self.laid_text(node), node)
     }
 
-    pub(super) fn node_content_height(&self, text: &str, width: f32) -> f32 {
-        content_height(text, width, self.theme)
+    pub(super) fn node_content_height(&self, node: &CanvasNode) -> f32 {
+        content_height(self.laid_text(node), node.width, self.theme)
+    }
+
+    /// What card `node`'s text is laid out from: its own, with what its embeds
+    /// read as — and, on the card being edited in one of its embeds, room for
+    /// that embed's editor ([`Board::hole`]).
+    pub(super) fn laid_text<'t>(&'t self, node: &'t CanvasNode) -> CardText<'t> {
+        let hole = self
+            .hole
+            .filter(|(index, ..)| self.nodes.get(*index).is_some_and(|edited| edited.id == node.id))
+            .map(|(_, embed, height)| (embed, height));
+        CardText { hole, ..CardText::new(node.text.as_deref().unwrap_or("(no content)"), self.embeds) }
     }
 
     /// The clamped scroll offset (world px) for a node, 0 when it fits.
     pub(super) fn node_scroll_offset(&self, node: &CanvasNode) -> f32 {
-        scroll_offset(self.config, self.theme, self.node_scroll, node)
+        scroll_offset(self.config, self.theme, self.laid_text(node), self.node_scroll, node)
     }
 
     /// The rectangle (screen) a card's Markdown is laid out against — see
@@ -417,13 +452,15 @@ impl Board<'_> {
             // document — the note's body from the vault, or the file name / URL
             // — so it draws its own way and skips the raster path entirely.
             if node.node_kind() != NodeKind::Text {
-                self.draw_reference_card(frame, node, rect, alpha);
+                self.draw_reference_card(frame, index, node, rect, alpha);
                 self.stroke_card(frame, &card, selected, accent, alpha);
                 continue;
             }
 
-            if self.editing != Some(index) {
-                let text = node.text.as_deref().unwrap_or("(no content)");
+            // The card being edited is the editor's to draw — but for one
+            // edited in an embed, which is drawn around the room it holds.
+            if self.editing != Some(index) || self.hole.is_some() {
+                let text = self.laid_text(node);
                 let wrap = crate::text_raster::card_text_wrap(node.width);
                 let highlight = self.search.as_ref().map(|s| {
                     let current = s.current_hit.and_then(|(node, ordinal)| {
@@ -436,7 +473,7 @@ impl Board<'_> {
                 // live text scrolled + clipped, with a draggable thumb — the raster
                 // snapshot only holds the visible top, so it can't scroll.
                 let scrollbar = self.scrollable(node).then(|| {
-                    let content = self.node_content_height(text, node.width);
+                    let content = self.node_content_height(node);
                     let scroll = self.node_scroll_offset(node);
                     scrollbar_thumb(rect, node.height, content, scroll, zoom).map(|(t, _)| (t, scroll))
                 }).flatten();
@@ -449,6 +486,7 @@ impl Board<'_> {
                     self.draw_search_hits(frame, scrolled, text, FONT_SIZE, wrap, alpha, highlight);
                     self.draw_quote_bars(frame, scrolled, rect, text, FONT_SIZE, wrap, alpha);
                     self.draw_table_rules(frame, scrolled, rect, text, FONT_SIZE, wrap, alpha);
+                    self.draw_embed_bars(frame, scrolled, rect, text, FONT_SIZE, wrap, alpha);
                     frame.with_clip(rect, |clipped| {
                         self.draw_markdown_live(clipped, scrolled, text, FONT_SIZE, wrap, alpha, highlight);
                     });
@@ -492,6 +530,7 @@ impl Board<'_> {
                         self.draw_search_hits(frame, rect, text, FONT_SIZE, wrap, alpha, highlight);
                         self.draw_quote_bars(frame, rect, rect, text, FONT_SIZE, wrap, alpha);
                         self.draw_table_rules(frame, rect, rect, text, FONT_SIZE, wrap, alpha);
+                        self.draw_embed_bars(frame, rect, rect, text, FONT_SIZE, wrap, alpha);
                         // Clip to the card so text that overflows a manually-undersized
                         // node doesn't spill past its border (the raster path is already
                         // node-sized, so it clips on its own).
@@ -580,30 +619,43 @@ impl Board<'_> {
     pub(super) fn draw_reference_card(
         &self,
         frame: &mut Frame,
+        index: usize,
         node: &CanvasNode,
         rect: Rectangle,
         alpha: f32,
     ) {
+        // A note being edited is the editor's to draw, below its name.
+        let editing = self.editing == Some(index);
+        // A note's quote bars, table rules and embeds' bars go before the
+        // clip, clipped by arithmetic, as a text card's do: filled inside
+        // it, they'd be painted over by the card. See `draw_search_hits`.
+        if node.node_kind() == NodeKind::Note
+            && !editing
+            && let Some(note) = self.notes.get(&node.id).filter(|note| !note.trim().is_empty())
+        {
+            let origin = Rectangle { y: rect.y + note_body_offset(node, Some(note), self.camera.zoom), height: 0.0, ..rect };
+            let text = CardText::new(note, self.embeds);
+            let wrap = crate::text_raster::card_text_wrap(node.width);
+            self.draw_quote_bars(frame, origin, rect, text, FONT_SIZE, wrap, alpha);
+            self.draw_table_rules(frame, origin, rect, text, FONT_SIZE, wrap, alpha);
+            self.draw_embed_bars(frame, origin, rect, text, FONT_SIZE, wrap, alpha);
+        }
         frame.with_clip(rect, |clipped| match node.node_kind() {
             NodeKind::Link => self.draw_link_card(clipped, node, rect, alpha),
-            _ => self.draw_note_card(clipped, node, rect, alpha),
+            _ => self.draw_note_card(clipped, node, rect, alpha, editing),
         });
     }
 
     /// A vault file embedded in the board: its name as a muted header over a
     /// hairline rule, then the note's Markdown body (or, for a file that isn't
-    /// a note, what kind of file it is).
-    pub(super) fn draw_note_card(&self, frame: &mut Frame, node: &CanvasNode, rect: Rectangle, alpha: f32) {
+    /// a note, what kind of file it is) — or, while it's edited, room for the
+    /// editor there.
+    pub(super) fn draw_note_card(&self, frame: &mut Frame, node: &CanvasNode, rect: Rectangle, alpha: f32, editing: bool) {
         let zoom = self.camera.zoom;
         let pad = NODE_TEXT_PAD_X * zoom;
         let attachment = node.node_kind() == NodeKind::Attachment;
         let note = self.notes.get(&node.id).map(String::as_str);
-        // An attachment is named in full: without its extension nothing said
-        // what kind of file the card stood for.
-        let name = if attachment { file_name(node) } else { node.file_title() };
-        // A note whose first heading is its own name already says it: the
-        // header repeated it, one line above the same words set large.
-        let header = name.filter(|name| !note.is_some_and(|text| first_heading_is(text, name)));
+        let header = note_header(node, note);
 
         let mut body_y = rect.y + NODE_TEXT_PAD_Y * zoom / 2.0;
         if let Some(name) = header {
@@ -632,6 +684,10 @@ impl Board<'_> {
             );
             body_y = rule_y + NODE_TEXT_PAD_Y * zoom / 2.0;
         }
+        debug_assert!((body_y - rect.y - note_body_offset(node, note, zoom)).abs() < 0.01, "the editor goes where the body is");
+        if editing {
+            return;
+        }
 
         match note {
             Some(text) if !text.trim().is_empty() => {
@@ -644,7 +700,8 @@ impl Board<'_> {
                     height: 0.0,
                 };
                 let wrap = crate::text_raster::card_text_wrap(node.width);
-                self.draw_markdown_live(frame, origin, text, FONT_SIZE, wrap, alpha, None);
+                // With what it embeds, as a text card is drawn.
+                self.draw_markdown_live(frame, origin, CardText::new(text, self.embeds), FONT_SIZE, wrap, alpha, None);
             }
             _ => {
                 // Nothing to show: say what the file is, or why there's no
@@ -753,8 +810,7 @@ impl Board<'_> {
         let fraction = iced_graphics::text::editor::editor_scroll_fraction();
         let rect = self.node_screen_rect(index, node);
         let alpha = self.node_layer_alpha();
-        let text = node.text.as_deref().unwrap_or("");
-        let content = self.node_content_height(text, node.width);
+        let content = self.node_content_height(node);
         let Some(thumb) = editing_thumb(rect, node.height, content, fraction, self.camera.zoom)
         else {
             return;
@@ -771,11 +827,11 @@ impl Board<'_> {
     /// are logical (unzoomed), matching the arguments the raster path passes to
     /// `snapshot_markdown`.
     #[allow(clippy::too_many_arguments)] // mirrors with_markdown_layout's params
-    pub(super) fn draw_markdown_live(
+    pub(super) fn draw_markdown_live<'t>(
         &self,
         frame: &mut Frame,
         rect: Rectangle,
-        text: &str,
+        text: impl Into<CardText<'t>>,
         font_size: f32,
         wrap_width: f32,
         alpha: f32,
@@ -799,8 +855,13 @@ impl Board<'_> {
                 // inked to read against it. The fills themselves are painted by
                 // `draw_search_hits`, into the *parent* frame — see there.
                 let query = highlight.map(|(q, _)| q).filter(|q| !q.is_empty());
+                // Only in the card's own text, where the find bar searched: a
+                // word in an embedded note isn't one of its matches.
                 let hits: Vec<Vec<Hit>> = match query {
-                    Some(query) => runs.iter().map(|r| self.match_hits(r, query)).collect(),
+                    Some(query) => runs
+                        .iter()
+                        .map(|r| if r.embed == 0 { self.match_hits(r, query) } else { Vec::new() })
+                        .collect(),
                     None => Vec::new(),
                 };
 
@@ -878,13 +939,13 @@ impl Board<'_> {
         frame: &mut Frame,
         rect: Rectangle,
         card: Rectangle,
-        text: &str,
+        text: CardText,
         font_size: f32,
         wrap_width: f32,
         alpha: f32,
     ) {
-        use crate::text_raster::{LINE_HEIGHT, MD_PADDING, QUOTE_BAR_INSET, QUOTE_BAR_WIDTH};
-        if !text.contains('>') {
+        use crate::text_raster::{LINE_HEIGHT, QUOTE_BAR_INSET, QUOTE_BAR_WIDTH};
+        if !text.may_hold('>') {
             return; // no quote, no layout to fetch
         }
         let zoom = self.camera.zoom;
@@ -898,11 +959,11 @@ impl Board<'_> {
             *self.theme,
             self.config.center_card_text,
             |runs| {
-                // The text column's left edge, as the layout placed it.
-                let column = (rect.width / zoom - (wrap_width - 2.0 * MD_PADDING).max(1.0)) / 2.0;
+                // Left of the block the quote is in: the text column, or an
+                // embedded note's, set in from it.
                 for run in runs.iter().filter(|run| run.quote) {
                     let bar = Rectangle::new(
-                        Point::new(rect.x + (column - QUOTE_BAR_INSET) * zoom, rect.y + run.y * zoom),
+                        Point::new(rect.x + (run.left - QUOTE_BAR_INSET) * zoom, rect.y + run.y * zoom),
                         Size::new(QUOTE_BAR_WIDTH * zoom, run.size * LINE_HEIGHT * zoom),
                     );
                     if let Some(bar) = bar.intersection(&card) {
@@ -924,12 +985,12 @@ impl Board<'_> {
         frame: &mut Frame,
         rect: Rectangle,
         card: Rectangle,
-        text: &str,
+        text: CardText,
         font_size: f32,
         wrap_width: f32,
         alpha: f32,
     ) {
-        if !text.contains('|') {
+        if !text.may_hold('|') {
             return; // no table, no layout to fetch
         }
         let zoom = self.camera.zoom;
@@ -942,11 +1003,53 @@ impl Board<'_> {
             font_size,
             *self.theme,
             self.config.center_card_text,
-            |rules| {
+            |rules, _| {
                 for rule in rules {
                     let line = Rectangle::new(
                         Point::new(rect.x + rule.x * zoom, rect.y + rule.y * zoom),
                         Size::new((rule.width * zoom).max(1.0), (rule.height * zoom).max(1.0)),
+                    );
+                    if let Some(line) = line.intersection(&card) {
+                        frame.fill_rectangle(line.position(), line.size(), Color { a: color.a * alpha, ..color });
+                    }
+                }
+            },
+        );
+    }
+
+    /// Draws the bar down the side of each note a card embeds, for the live
+    /// path — the bitmap path paints its own. Before the clip and clipped by
+    /// arithmetic, like the rules; at least a pixel wide on screen, or a card
+    /// zoomed out loses it.
+    #[allow(clippy::too_many_arguments)] // mirrors `draw_table_rules`'
+    pub(super) fn draw_embed_bars(
+        &self,
+        frame: &mut Frame,
+        rect: Rectangle,
+        card: Rectangle,
+        text: CardText,
+        font_size: f32,
+        wrap_width: f32,
+        alpha: f32,
+    ) {
+        if text.embeds.fingerprint(text.text) == 0 {
+            return; // nothing embedded, no layout to fetch
+        }
+        let zoom = self.camera.zoom;
+        let color = crate::text_raster::embed_bar_color(self.theme);
+        crate::text_raster::with_markdown_rules(
+            text,
+            rect.width / zoom,
+            rect.height / zoom,
+            wrap_width,
+            font_size,
+            *self.theme,
+            self.config.center_card_text,
+            |_, bars| {
+                for bar in bars {
+                    let line = Rectangle::new(
+                        Point::new(rect.x + bar.x * zoom, rect.y + bar.y * zoom),
+                        Size::new((bar.width * zoom).max(1.0), bar.height * zoom),
                     );
                     if let Some(line) = line.intersection(&card) {
                         frame.fill_rectangle(line.position(), line.size(), Color { a: color.a * alpha, ..color });
@@ -995,17 +1098,8 @@ mod node_kind_tests {
 
 #[cfg(test)]
 mod reference_card_tests {
-    use super::{file_kind, first_heading_is};
+    use super::file_kind;
     use thinkboard_core::fixtures::node;
-
-    #[test]
-    fn a_note_headed_with_its_own_name_needs_no_header() {
-        assert!(first_heading_is("# Meeting notes\n\nbody", "Meeting notes"));
-        assert!(first_heading_is("\n\n#  meeting NOTES  \n", "Meeting notes"), "blank lines, case, spacing");
-        assert!(!first_heading_is("Intro first\n# Meeting notes", "Meeting notes"), "only the first line counts");
-        assert!(!first_heading_is("## Meeting notes", "Meeting notes"), "only a title-level heading");
-        assert!(!first_heading_is("# Agenda", "Meeting notes"));
-    }
 
     #[test]
     fn an_attachment_says_what_kind_of_file_it_is() {

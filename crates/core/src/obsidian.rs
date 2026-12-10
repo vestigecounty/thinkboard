@@ -75,6 +75,27 @@ pub fn vaults() -> Vec<Vault> {
     found
 }
 
+/// Whether `path` is in a vault Obsidian knows, which is what decides that a
+/// note is Obsidian's to open rather than the system's.
+pub fn knows(vaults: &[Vault], path: &Path) -> bool {
+    vaults.iter().any(|vault| path.starts_with(&vault.path))
+}
+
+/// The address that opens the note at `path` in Obsidian:
+/// `obsidian://open?path=`, the whole path, which needs no vault named. Every
+/// byte but the few a URL leaves bare is escaped, `/` too, as Obsidian's own
+/// examples write it.
+pub fn open_uri(path: &Path) -> String {
+    let mut uri = String::from("obsidian://open?path=");
+    for byte in path.to_string_lossy().bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => uri.push(char::from(byte)),
+            _ => uri.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    uri
+}
+
 /// Several registries' vaults as one list, best guess first. A vault in more
 /// than one — moved from one install to another — is offered once, as the
 /// registry that has it open, or opened it last, says.
@@ -132,6 +153,23 @@ fn vault_name(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_note_opens_in_obsidian_by_its_whole_path_escaped() {
+        assert_eq!(
+            open_uri(Path::new("/Users/ana/My Vault/Daily/2026-12-10.md")),
+            "obsidian://open?path=%2FUsers%2Fana%2FMy%20Vault%2FDaily%2F2026-12-10.md"
+        );
+        assert_eq!(open_uri(Path::new("/v/Café & co.md")), "obsidian://open?path=%2Fv%2FCaf%C3%A9%20%26%20co.md");
+    }
+
+    #[test]
+    fn a_note_is_obsidians_only_inside_a_vault_it_knows() {
+        let vault = Vault { path: "/v/Notes".into(), name: "Notes".into(), open: true, last_opened: 0 };
+        assert!(knows(std::slice::from_ref(&vault), Path::new("/v/Notes/Daily/x.md")));
+        // A folder whose name merely starts the same isn't inside it.
+        assert!(!knows(&[vault], Path::new("/v/Notes2/x.md")));
+    }
 
     const SAMPLE: &str = r#"{
         "vaults": {

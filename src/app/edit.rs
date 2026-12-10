@@ -39,7 +39,7 @@ const MIN_EDITOR_WIDTH: f32 = 24.0;
 
 /// Which piece of a node the editor is editing.
 ///
-/// The two share everything — the widget, the text-level undo, the key
+/// They share everything — the widget, the text-level undo, the key
 /// bindings — and differ only in where the text comes from and goes back to,
 /// in where the box is drawn, and in that a caption is one line: Return ends
 /// it, and a pasted line break is a space.
@@ -49,6 +49,11 @@ pub(super) enum EditTarget {
     Body,
     /// A group frame's caption, laid out along its header strip.
     Label,
+    /// A note from the vault, written back to its file (`embeds::NoteEdit`):
+    /// a note card's, over the card's body — or, with `embed`, the note one
+    /// of a text card's `![[…]]` shows, by its number there, edited where
+    /// it's drawn, in room the card holds for it.
+    Note { embed: Option<u16> },
 }
 
 pub(super) struct Editing {
@@ -66,6 +71,8 @@ pub(super) struct Editing {
     /// editing starts from a double-click; consumed by
     /// [`Message::PlaceEditorCaret`].
     pub(super) pending_caret: Option<Point>,
+    /// The note's file and where the text goes in it, for a note target.
+    pub(super) note: Option<super::embeds::NoteEdit>,
 }
 
 impl Editing {
@@ -78,6 +85,7 @@ impl Editing {
             redo: Vec::new(),
             last_snapshot: Instant::now(),
             pending_caret: None,
+            note: None,
         }
     }
 
@@ -418,6 +426,8 @@ fn edited_value(node: &crate::model::CanvasNode, target: EditTarget) -> Option<S
     match target {
         EditTarget::Body => node.text.clone(),
         EditTarget::Label => node.label().map(str::to_owned),
+        // A note is its own file, not the board's: it never earns a step.
+        EditTarget::Note { .. } => None,
     }
 }
 
@@ -432,15 +442,29 @@ impl App {
         let Some(node) = self.nodes.get(index) else {
             return Task::none();
         };
-        let (target, seed) = if node.is_text() {
-            (EditTarget::Body, node.text.as_deref().unwrap_or("").trim().to_owned())
+        // A double-click in a note a card embeds edits the note, where it's
+        // drawn; anywhere else on the card, the card's own text. A note card
+        // is its note.
+        let embedded = caret_at.filter(|_| node.is_text()).and_then(|at| self.embed_at(index, at));
+        let (target, seed, note) = if let Some((embed, path, heading)) = embedded
+            && let Some((note, text)) = super::embeds::NoteEdit::open(path, heading.as_deref())
+        {
+            (EditTarget::Note { embed: Some(embed) }, text, Some(note))
+        } else if node.is_text() {
+            (EditTarget::Body, node.text.as_deref().unwrap_or("").trim().to_owned(), None)
         } else if node.is_group() {
-            (EditTarget::Label, node.label().unwrap_or("").to_owned())
+            (EditTarget::Label, node.label().unwrap_or("").to_owned(), None)
+        } else if node.node_kind() == crate::model::NodeKind::Note
+            && let Some((note, text)) = self.note_card_path(node).and_then(|path| super::embeds::NoteEdit::open(path, None))
+        {
+            (EditTarget::Note { embed: None }, text, Some(note))
         } else {
             return Task::none();
         };
         // Where a double-click landed in the text — found before anything below
-        // resizes or unscrolls the card it's measured on.
+        // resizes or unscrolls the card it's measured on. A note's editor is
+        // clicked at the same point once it's laid out (`pending_caret`): it
+        // shows the note's source where the note was drawn.
         let caret = caret_at
             .filter(|_| target == EditTarget::Body)
             .and_then(|at| self.text_position_at(index, at));
@@ -454,6 +478,7 @@ impl App {
         };
         self.rasters.invalidate(index);
         let mut editing = Editing::new(index, target, &seed);
+        editing.note = note;
         match caret {
             // The editor scrolls itself to the caret when it first lays out.
             Some(position) => editing.content.move_to(text_editor::Cursor { position, selection: None }),
@@ -466,6 +491,8 @@ impl App {
             editing.content.perform(text_editor::Action::SelectAll);
         }
         self.editing = Some(editing);
+        self.size_hole();
+        self.keep_hole_in_view();
         self.cache.clear();
         // With scrollbars on, editing a node re-grows it to fit (its shrink was
         // temporary): drop its scroll and autosize before anything else, so the
@@ -552,6 +579,17 @@ impl App {
                         completion_anchor = self.completion_anchor(index);
                     }
                 }
+                // Written to its file now, where it isn't already; the board
+                // draws the note as it now is once it's read again. A card that
+                // showed all of its note before shows all of it still.
+                EditTarget::Note { embed } => {
+                    let fitted = embed.is_some() && self.card_fits(index);
+                    self.save_note(true);
+                    self.notes_changed();
+                    if fitted {
+                        self.embeds.grow_when_read(&self.nodes[index].id);
+                    }
+                }
                 EditTarget::Label => {
                     // A caption left blank goes back to Obsidian's name for a
                     // new group rather than to none, or the frame would have
@@ -602,7 +640,10 @@ impl App {
         self.fresh_node = None;
         self.fresh_undo = None;
         self.editing = None;
-        self.mark_dirty();
+        // A note is written as itself; the board is unchanged by it.
+        if !matches!(target, EditTarget::Note { .. }) {
+            self.mark_dirty();
+        }
         self.cache.clear();
         let mut tasks = vec![self.refresh_snapshots(), self.schedule_recluster()];
         if let Some(anchor) = completion_anchor {
@@ -619,6 +660,10 @@ impl App {
         let Some(editing) = &mut self.editing else {
             return;
         };
+        // A note isn't the card's; its file is followed (`notes_changed`).
+        if editing.note.is_some() {
+            return;
+        }
         let Some(value) = self.nodes.get(editing.index).map(|node| edited_value(node, editing.target)) else {
             return;
         };
@@ -750,15 +795,25 @@ impl App {
         let target = self.editing.as_ref().map(|e| e.target).unwrap_or(EditTarget::Body);
         match target {
             EditTarget::Body => {
-                if let Some(node) = self.nodes.get_mut(index) {
-                    node.text = Some(text);
-                }
+                let before = self.nodes.get_mut(index).and_then(|node| node.text.replace(text));
+                self.embeds_edited(index, before.as_deref());
                 self.autosize_node(index, false);
             }
             EditTarget::Label => {
                 if let Some(node) = self.nodes.get_mut(index) {
                     node.set_label(&text);
                 }
+            }
+            // Written once typing pauses (`save_note`), not into the board.
+            EditTarget::Note { .. } => {
+                if let Some(note) = self.editing.as_mut().and_then(|editing| editing.note.as_mut()) {
+                    note.dirty = true;
+                    note.edited = Instant::now();
+                }
+                self.size_hole();
+                self.keep_hole_in_view();
+                self.cache.clear();
+                return;
             }
         }
         self.mark_dirty();
@@ -854,7 +909,7 @@ impl App {
         let node = self.nodes.get(index)?;
         let rect = node_world_rect(node);
         match self.editing.as_ref()?.target {
-            EditTarget::Body => Some(rect),
+            EditTarget::Body | EditTarget::Note { .. } => Some(rect),
             EditTarget::Label => Some(board::group_header(rect, 1.0)),
         }
     }
@@ -867,6 +922,12 @@ impl App {
         let editing = self.editing.as_ref()?;
         let rect = self.camera.rect_to_screen(node_world_rect(node));
         let zoom = self.camera.zoom;
+
+        match editing.target {
+            EditTarget::Note { embed: Some(_) } => return self.embed_editor_box(index),
+            EditTarget::Note { embed: None } => return self.note_card_editor_box(index),
+            _ => {}
+        }
 
         if editing.target == EditTarget::Label {
             // Along the header strip, laid out where `draw_groups` puts the
@@ -924,6 +985,63 @@ impl App {
         })
     }
 
+    /// The editor of an embed edited where it's drawn: over the room the card
+    /// holds for it (`App::hole`), beside the embed's bar, in its column.
+    fn embed_editor_box(&self, index: usize) -> Option<EditorBox> {
+        let (_, embed, room) = self.hole()?;
+        let node = self.nodes.get(index)?;
+        let text = text_raster::CardText {
+            hole: Some((embed, room)),
+            ..text_raster::CardText::new(node.text.as_deref()?, &self.embeds.notes)
+        };
+        let scroll = board::scrolls(&self.config, &self.theme, text, node)
+            .then(|| board::scroll_offset(&self.config, &self.theme, text, &self.node_scroll, node));
+        let frame = board::text_frame(node_world_rect(node), scroll, 1.0);
+        let wrap = text_raster::card_text_wrap(node.width);
+        let blocks = text_raster::markdown_embeds(text, frame.width, frame.height, wrap, FONT_SIZE, self.theme, self.config.center_card_text);
+        let (_, block) = blocks.into_iter().find(|(which, _)| *which == embed)?;
+        let world = Rectangle {
+            x: frame.x + block.x + text_raster::EMBED_INDENT,
+            y: frame.y + block.y,
+            width: (block.width - text_raster::EMBED_INDENT).max(1.0),
+            height: block.height,
+        };
+        let screen = self.camera.rect_to_screen(world);
+        // Aligned as the note is drawn, by the card's rule for its own text.
+        let centered = self.config.center_card_text && markdown::is_simple(&self.editing.as_ref()?.content.text());
+        Some(EditorBox { origin: screen.position(), width: screen.width, height: screen.height, centered, font_size: FONT_SIZE })
+    }
+
+    /// The editor of a note card's note: over its body, below the file's
+    /// name, in the column the note is drawn in, to the card's foot.
+    fn note_card_editor_box(&self, index: usize) -> Option<EditorBox> {
+        let node = self.nodes.get(index)?;
+        let zoom = self.camera.zoom;
+        let rect = self.camera.rect_to_screen(node_world_rect(node));
+        let note = self.notes.get(&node.id).map(String::as_str);
+        let top = rect.y + board::note_body_offset(node, note, zoom);
+        let width = (text_raster::editor_text_wrap(node.width) * zoom).min(rect.width);
+        let line = FONT_SIZE * zoom * text_raster::LINE_HEIGHT;
+        let height = (rect.y + rect.height - text_raster::NODE_PAD_Y * zoom / 2.0 - top).max(line);
+        // Aligned as the note is drawn, by the card's rule for its own text.
+        let centered = self.config.center_card_text && markdown::is_simple(&self.editing.as_ref()?.content.text());
+        Some(EditorBox {
+            origin: Point::new(rect.x + (rect.width - width) / 2.0, top),
+            width,
+            height,
+            centered,
+            font_size: FONT_SIZE,
+        })
+    }
+
+    /// Whether card `index` shows all of its text, embeds and all.
+    pub(super) fn card_fits(&self, index: usize) -> bool {
+        self.nodes.get(index).is_some_and(|node| {
+            let text = text_raster::CardText::new(node.text.as_deref().unwrap_or_default(), &self.embeds.notes);
+            board::content_height(text, node.width, &self.theme) <= node.height + 0.5
+        })
+    }
+
     /// Screen-space top-left of the editing overlay's text for `index` — the
     /// origin a click maps against for deferred caret placement.
     fn editor_text_origin(&self, index: usize) -> Option<Point> {
@@ -941,17 +1059,19 @@ impl App {
     /// opened at its top, with the caret in a paragraph that hadn't been on
     /// screen. `None` where the text can't be traced back to the source, and
     /// the click is placed the old way.
-    fn text_position_at(&self, index: usize, at: Point) -> Option<text_editor::Position> {
+    pub(super) fn text_position_at(&self, index: usize, at: Point) -> Option<text_editor::Position> {
         let node = self.nodes.get(index)?;
         let text = node.text.as_deref()?;
         let source = text.trim();
-        let scroll = board::scrolls(&self.config, node)
-            .then(|| board::scroll_offset(&self.config, &self.theme, &self.node_scroll, node));
+        let embeds = &self.embeds.notes;
+        let laid = self.laid_text(node);
+        let scroll = board::scrolls(&self.config, &self.theme, laid, node)
+            .then(|| board::scroll_offset(&self.config, &self.theme, laid, &self.node_scroll, node));
         let frame = board::text_frame(node_world_rect(node), scroll, 1.0);
         let (x, y) = (at.x - frame.x, at.y - frame.y);
         let wrap = text_raster::card_text_wrap(node.width);
         let offset = text_raster::with_markdown_layout(
-            text,
+            text_raster::CardText::new(text, embeds),
             frame.width,
             frame.height,
             wrap,
@@ -979,9 +1099,20 @@ impl App {
                     .chain([run.text.len()])
                     .min_by(|&a, &b| (advance(a) - (x - run.x)).abs().total_cmp(&(advance(b) - (x - run.x)).abs()))?;
                 // Each run found in the source after the one before it, so a
-                // word that recurs is found where this run of it is.
+                // word that recurs is found where this run of it is. A run of
+                // an embedded note isn't in the source at all: one is the
+                // `![[…]]` after the last run found, and the caret goes after
+                // it; looked for, a word of the note could turn up further
+                // down the card and take the runs after it there too.
                 let mut from = 0;
                 for (i, run) in runs.iter().enumerate() {
+                    if run.embed > 0 {
+                        if i == target {
+                            let at = from + source.get(from..)?.find("![[")?;
+                            return Some(at + source[at..].find("]]").map_or(0, |end| end + 2));
+                        }
+                        continue;
+                    }
                     let found = locate(source, from, &run.text);
                     if i == target {
                         return found.map(|(start, skipped, _)| start + within.saturating_sub(skipped));

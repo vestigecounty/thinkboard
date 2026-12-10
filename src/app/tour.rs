@@ -2124,6 +2124,133 @@ fn themes() {
 
 /// What a card can be besides text: an image, an embedded note, an
 /// attachment, a web link — from a vault made for them.
+/// Obsidian's embeds and wikilinks, from a vault on disk: a daily note in its
+/// own folder, sized as Obsidian left it (so it scrolls); a section; a note
+/// embedding a note; one that isn't there yet; plain links. Then an embed
+/// typed into a new card, which grows to it once the note's read, and the
+/// missing one made.
+fn embeds() {
+    use thinkboard_core::fixtures::node;
+    let dir = std::env::temp_dir().join(format!("thinkboard-tour-embeds-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Daily")).expect("a vault");
+    let write = |path: &str, text: &str| std::fs::write(dir.join(path), text).expect("a note");
+    write(
+        "Daily/2026-12-10.md",
+        "---\ntags: daily\n---\n# Thursday\n\n- [x] call Ana about the flat\n- [ ] book the 28 tram tour\n- [ ] pack the adapter\n\n> Pastéis at Manteigaria, not Belém — shorter queue.\n\nEvening: fado in Alfama, booked for 21:30.",
+    );
+    write(
+        "Plans.md",
+        "# Trip plans\n\n## Lisbon\n\nThree nights in **Alfama**, close to the tram.\n\n| Day | Where |\n|---|---|\n| Fri | Belém |\n| Sat | Sintra |\n\n## Porto\n\nTwo nights by the river; port tasting in Gaia.",
+    );
+    write("Inbox.md", "Things to sort before Friday:\n\n![[Plans#Porto]]");
+    let card = |id: &str, text: &str, (x, y, w, h): (f32, f32, f32, f32)| CanvasNode {
+        text: Some(text.to_owned()),
+        x,
+        y,
+        width: w,
+        height: h,
+        ..node(id)
+    };
+    let board = CanvasDocument {
+        nodes: vec![
+            card("today", "**Today**\n\n![[2026-12-10]]", (0.0, 0.0, 360.0, 220.0)),
+            card("lisbon", "From the plan:\n\n![[Plans#Lisbon]]", (420.0, 0.0, 360.0, 300.0)),
+            card("inbox", "![[Inbox]]", (840.0, 0.0, 320.0, 220.0)),
+            card("tomorrow", "![[2026-12-11]]", (840.0, 260.0, 320.0, 70.0)),
+            card("links", "See [[Plans]], [[Plans#Porto|the Porto part]] and [[Packing]].", (420.0, 360.0, 360.0, 80.0)),
+            CanvasNode {
+                kind: "file".to_owned(),
+                text: None,
+                file: Some("Inbox.md".to_owned()),
+                x: 840.0,
+                y: 380.0,
+                width: 320.0,
+                height: 160.0,
+                ..node("inbox-card")
+            },
+        ],
+        edges: Vec::new(),
+        extra: serde_json::Map::new(),
+    };
+    let path = dir.join("Trip.canvas");
+    board.save(&path).expect("the board");
+
+    let mut tour = Tour::new("embeds", file_launch(&path));
+    tour.app.base_path = dir.clone();
+    tour.settle_until(|app| app.embeds.notes.lookup("2026-12-10").is_some());
+    tour.shot("open");
+
+    // Scrolled, as a card shorter than its note is.
+    let today = tour.find("**Today**");
+    tour.swipe(tour.node_center(today), 0.0, -120.0);
+    tour.shot("scrolled");
+
+    // A wikilink followed: selected first, as any card's link is, then
+    // clicked — written down rather than opened, under test.
+    let links = tour.find("See [[Plans]]");
+    tour.hand_click(tour.node_center(links));
+    let node = tour.app.nodes[links].clone();
+    let text = text_raster::CardText::new(node.text.as_deref().expect("text"), &tour.app.embeds.notes);
+    let wrap = text_raster::card_text_wrap(node.width);
+    let word = text_raster::with_markdown_layout(text, node.width, node.height, wrap, FONT_SIZE, tour.app.theme, tour.app.config.center_card_text, |runs| {
+        let run = runs.iter().find(|run| run.link == Some(text_raster::Link::Note("Plans".to_owned()))).expect("the link");
+        Point::new(node.x + run.x + run.width / 2.0, node.y + run.y + run.size / 2.0)
+    });
+    tour.move_to(tour.app.camera.to_screen(word));
+    tour.shot("link-hovered");
+    tour.hand_click(tour.app.camera.to_screen(word));
+    let opened = crate::platform::OPENED.lock().expect("what was opened").clone();
+    assert!(opened.iter().any(|target| target == dir.join("Plans.md").as_os_str()), "{opened:?}");
+
+    // The plan's Lisbon section, edited where the card shows it: room held
+    // for its editor, which shows the section's source, and written into
+    // the plan when the edit ends.
+    let lisbon = tour.find("From the plan");
+    let in_embed = {
+        let app = &tour.app;
+        let node = &app.nodes[lisbon];
+        let frame = board::text_frame(arrange::node_world_rect(node), None, 1.0);
+        let wrap = text_raster::card_text_wrap(node.width);
+        let blocks = text_raster::markdown_embeds(app.laid_text(node), frame.width, frame.height, wrap, FONT_SIZE, app.theme, app.config.center_card_text);
+        let (_, block) = blocks.first().copied().expect("the embed");
+        app.camera.to_screen(Point::new(frame.x + block.x + 60.0, frame.y + block.y + 30.0))
+    };
+    tour.double_click(in_embed);
+    tour.chord(Modifiers::COMMAND, "a");
+    tour.key(Key::Named(key::Named::ArrowDown), None);
+    tour.type_text("\n\nAnd the **15** out to Belém.");
+    tour.shot("editing-an-embed");
+    tour.named(key::Named::Escape);
+    tour.settle_until(|app| app.embeds.notes.lookup("Plans").flatten().is_some_and(|note| note.text.contains("the **15**")));
+    tour.shot("embed-edited");
+    assert!(std::fs::read_to_string(dir.join("Plans.md")).expect("the plan").contains("And the **15** out to Belém."));
+
+    // A note card, edited over its body.
+    let inbox = tour.app.nodes.iter().position(|n| n.id == "inbox-card").expect("the note card");
+    tour.double_click(tour.node_center(inbox));
+    tour.shot("editing-a-note-card");
+    tour.named(key::Named::Escape);
+
+    // A new card, an embed typed into it: a link while it's read, then the
+    // note, with the card grown to it.
+    tour.app.config.double_click_adds_card = true;
+    tour.double_click(Point::new(300.0, 640.0));
+    tour.type_text("![[Plans#Porto]]");
+    tour.named(key::Named::Escape);
+    // Grown past the one line its link took, to its section: a heading and
+    // a line.
+    tour.settle_until(|app| app.nodes.iter().any(|n| n.text.as_deref() == Some("![[Plans#Porto]]") && n.height > 80.0));
+    tour.shot("typed");
+
+    // Tomorrow's note made: the missing one fills in when it's summoned again.
+    write("2026-12-11.md", "# Friday\n\nTrain to Porto at 9:05.");
+    tour.send(Message::NotesChanged);
+    tour.settle_until(|app| app.embeds.notes.lookup("2026-12-11").flatten().is_some());
+    tour.shot("made");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn card_kinds() {
     let dir = std::env::temp_dir().join(format!("thinkboard-tour-kinds-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -3335,7 +3462,7 @@ fn long_cards() {
     tour.shot("scrolled-over-it");
     tour.swipe(over, 0.0, 300.0);
     // As it's drawn: what's kept can run past the end, and is clamped on use.
-    let scroll = |tour: &Tour| board::scroll_offset(&tour.app.config, &tour.app.theme, &tour.app.node_scroll, &tour.app.nodes[article]);
+    let scroll = |tour: &Tour| board::scroll_offset(&tour.app.config, &tour.app.theme, tour.app.laid_text(&tour.app.nodes[article]), &tour.app.node_scroll, &tour.app.nodes[article]);
     assert!(after.1.is_some_and(|scrolled| scrolled > 0.0) && after.0 == before.0, "the card scrolled, the board stayed");
     assert_eq!(scroll(&tour), 0.0, "and back");
 
@@ -4533,6 +4660,7 @@ const SCENES: &[(&str, fn())] = &[
     ("offscreen", offscreen),
     ("small_windows", small_windows),
     ("canvas", canvas),
+    ("embeds", embeds),
 ];
 
 /// Not a scene — nothing drawn, so no GPU: the real client, asking a model

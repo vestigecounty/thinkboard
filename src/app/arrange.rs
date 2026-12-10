@@ -257,8 +257,10 @@ impl App {
         // text wrap while the width chases the single-line extent, then snap on
         // commit.
         let wrap = text_raster::card_text_wrap(max_width);
+        // Read as it's drawn, with the notes it embeds.
+        let read = text_raster::CardText::new(&text, &self.embeds.notes);
         let (text_width, text_height) = if rendered {
-            text_raster::measure_markdown(&text, wrap, FONT_SIZE, &self.theme)
+            text_raster::measure_markdown(read, wrap, FONT_SIZE, &self.theme)
         } else {
             // And no smaller than the read view it's about to become. A heading
             // is typed at body size but rendered large, so sized to the source
@@ -267,8 +269,7 @@ impl App {
             // where it is (bar the trailing blank line the commit trims).
             let (source_width, source_height) =
                 text_raster::measure_source_card(&text, wrap, FONT_SIZE, &self.theme);
-            let (read_width, read_height) =
-                text_raster::measure_markdown(&text, wrap, FONT_SIZE, &self.theme);
+            let (read_width, read_height) = text_raster::measure_markdown(read, wrap, FONT_SIZE, &self.theme);
             (source_width.max(read_width), source_height.max(read_height))
         };
 
@@ -339,17 +340,20 @@ impl App {
         // node scrollbars on, drop the content floor so the node can shrink past
         // its text and the overflow scrolls.
         let text = node.text.clone().unwrap_or_default();
+        let embeds = &self.embeds.notes;
         let (_, text_height) = text_raster::measure_markdown(
-            text.trim(),
+            text_raster::CardText::new(text.trim(), embeds),
             text_raster::card_text_wrap(width),
             FONT_SIZE,
             &self.theme,
         );
         // A card taller than the ceiling scrolls whatever the setting says, so
         // it can also be dragged shorter than its text — otherwise a long card
-        // could never be resized down at all.
+        // could never be resized down at all. So does one that embeds a note
+        // (`board::scrolls`), which may be any length.
         let scrolls = self.config.card_scrollbars
-            || text_height + text_raster::NODE_PAD_Y > text_raster::MAX_AUTO_HEIGHT;
+            || text_height + text_raster::NODE_PAD_Y > text_raster::MAX_AUTO_HEIGHT
+            || embeds.fingerprint(&text) != 0;
         let min_height = resize_min_height(scrolls, text_height);
         let height = drag_h.max(min_height).max(MIN_SCROLLABLE_NODE_HEIGHT);
         (width, height)
