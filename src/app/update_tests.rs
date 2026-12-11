@@ -1455,6 +1455,25 @@ fn double_clicking_a_long_card_puts_the_caret_on_the_word_under_it() {
 }
 
 #[test]
+fn double_clicking_a_list_items_second_line_puts_the_caret_on_the_word_under_it() {
+    // An item's lines after its first are set in under its text, wrapped or
+    // after a newline, and a click there is traced back to the source.
+    let list = "- [ ] Book the 28 tram tour before the morning queue starts at Martim Moniz\n- [ ] Pack the adapter\n  and the spare cable";
+    let mut app = app_with(vec![CanvasNode { width: 240.0, height: 240.0, ..text_node("a", list) }], Vec::new());
+    for (word, want) in [("Moniz", 0), ("spare", 2)] {
+        let at = drawn_at(&app, 0, word);
+        send(&mut app, Message::StartEditing { index: 0, at: Some(at) });
+        let editing = app.editing.as_ref().expect("editing");
+        let position = editing.content.cursor().position;
+        let line = editing.content.line(position.line).expect("a line").text.into_owned();
+        assert_eq!(position.line, want, "{word}: caret on {line:?}");
+        let column = line.find(word).unwrap();
+        assert!((column..=column + 2).contains(&position.column), "{word}: column {} in {line:?}", position.column);
+        send(&mut app, Message::StopEditing);
+    }
+}
+
+#[test]
 fn find_scrolls_a_long_card_to_its_hit() {
     // The hit was counted and highlighted, and out of sight below the card's
     // edge, in the part of the card it hadn't scrolled to.

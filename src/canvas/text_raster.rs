@@ -858,7 +858,9 @@ fn lay_out_markdown(text: CardText, wrap_px: f32, wrap: Wrap, font_size: f32, th
 // laid out as blocks stacked a blank line apart — each stretch of text between
 // tables in a buffer of its own, each table cell in one — and the measuring,
 // the bitmap and the live text all take their places from [`lay_out`], or
-// they'd disagree about where a cell is.
+// they'd disagree about where a cell is. A list item can't share a buffer
+// either, for the same want of a second width: its text is a buffer of its
+// own, beside its bullet ([`flow_pieces`]).
 
 /// Padding between a table cell's text and its rules, and the rules' width,
 /// in logical px.
@@ -913,6 +915,13 @@ struct Piece {
     buffer: Buffer,
     x: f32,
     y: f32,
+    /// The left edge of the block it's in, which a quote's bar stands left
+    /// of: a list item's text is set in from it, and an embedded note's
+    /// block from the card's.
+    left: f32,
+    /// A list item's bullet or box, beside its text: the line's bar is its
+    /// text's to draw.
+    gutter: bool,
 }
 
 /// The spans one block is made of: a stretch between tables and embeds, one
@@ -999,9 +1008,8 @@ fn lay_out_range(
                 if (after || before) && spans[range.clone()].iter().all(|span| span.text.trim().is_empty()) {
                     continue;
                 }
-                let buffer = flow_buffer(font_system, spans, range.clone(), setting, theme, after, before);
-                let extent = buffer_extent(&buffer);
-                laid.pieces.push(Piece { buffer, x: 0.0, y });
+                let (pieces, extent) = flow_pieces(font_system, spans, range.clone(), setting, theme, after, before);
+                laid.pieces.extend(pieces.into_iter().map(|piece| Piece { y: piece.y + y, ..piece }));
                 extent
             }
             Block::Table(range) => lay_out_table(font_system, spans, range.clone(), setting, theme, y, &mut laid),
@@ -1027,7 +1035,12 @@ fn lay_out_range(
                         let shift = |r: &iced::Rectangle| iced::Rectangle { x: r.x + indent, y: r.y + y, ..*r };
                         laid.rules.extend(note.rules.iter().map(shift));
                         laid.bars.extend(note.bars.iter().map(shift));
-                        laid.pieces.extend(note.pieces.into_iter().map(|piece| Piece { x: piece.x + indent, y: piece.y + y, ..piece }));
+                        laid.pieces.extend(note.pieces.into_iter().map(|piece| Piece {
+                            x: piece.x + indent,
+                            y: piece.y + y,
+                            left: piece.left + indent,
+                            ..piece
+                        }));
                         laid.width = laid.width.max(note.width + indent);
                         note.height
                     }
@@ -1048,8 +1061,15 @@ fn lay_out_range(
     laid
 }
 
-/// A stretch of flowing text in one buffer, as every card's text used to be.
-fn flow_buffer(
+/// A stretch of flowing text, as the pieces it's laid out in — from the
+/// block's top-left — and their extent.
+///
+/// Text in no list is one buffer, as every card's text used to be. A list
+/// item's text is set in a column of its own, beside its bullet or box, so a
+/// line it runs on to — wrapped, or after a newline — starts under its text
+/// and not back under the bullet: a buffer has one wrap width and no hanging
+/// indent. A nested item's bullet keeps the indent the parser gives it.
+fn flow_pieces(
     font_system: &mut FontSystem,
     spans: &[markdown::Span],
     range: std::ops::Range<usize>,
@@ -1057,17 +1077,139 @@ fn flow_buffer(
     theme: &Theme,
     trim_start: bool,
     trim_end: bool,
-) -> Buffer {
+) -> (Vec<Piece>, (f32, f32)) {
+    let rich = flow_text(spans, range, setting, theme, trim_start, trim_end);
+    let span = |attrs: &Attrs| &spans[attrs.metadata];
+    if !rich.iter().any(|(_, attrs)| span(attrs).list > 0) {
+        let buffer = set_flow(font_system, spans, rich, setting.wrap_px, setting, theme, setting.centered);
+        let extent = buffer_extent(&buffer);
+        return (vec![Piece { buffer, x: 0.0, y: 0.0, left: 0.0, gutter: false }], extent);
+    }
+
+    // Where each part starts in the text as a whole, and the text's lines.
+    let starts: Vec<usize> = rich.iter().scan(0, |at, (text, _)| Some(std::mem::replace(at, *at + text.len()))).collect();
+    let total = starts.last().zip(rich.last()).map_or(0, |(at, (text, _))| at + text.len());
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for ((text, _), at) in rich.iter().zip(&starts) {
+        for (newline, _) in text.match_indices('\n') {
+            lines.push(start..at + newline);
+            start = at + newline + 1;
+        }
+    }
+    lines.push(start..total);
+    let slice = |range: std::ops::Range<usize>| -> Vec<(&str, Attrs<'static>)> {
+        rich.iter()
+            .zip(&starts)
+            .filter_map(|((text, attrs), &at)| {
+                let (from, to) = (range.start.max(at), range.end.min(at + text.len()));
+                (from < to).then(|| (&text[from - at..to - at], attrs.clone()))
+            })
+            .collect()
+    };
+
+    // The runs of lines set at one left edge: each item's own, from the line
+    // its bullet starts, and each stretch of text in no list. A blank line
+    // goes with the lines before it.
+    struct Run {
+        text: std::ops::Range<usize>,
+        /// How many lines it holds: a buffer makes none of a last newline.
+        lines: usize,
+        /// Where its text starts.
+        x: f32,
+        list: bool,
+        /// Its item's bullet or box, indent and all.
+        gutter: Option<Buffer>,
+    }
+    let mut runs: Vec<Run> = Vec::new();
+    // Where the text of the last item at each depth starts; depth 0 is no
+    // list.
+    let mut hang = vec![0.0f32];
+    for line in lines {
+        let parts = slice(line.clone());
+        let Some((_, first)) = parts.first() else {
+            match runs.last_mut() {
+                Some(run) => (run.text.end, run.lines) = (line.end, run.lines + 1),
+                None => runs.push(Run { text: line, lines: 1, x: 0.0, list: false, gutter: None }),
+            }
+            continue;
+        };
+        let depth = usize::from(span(first).list);
+        let marker: Vec<_> = parts.iter().take_while(|(_, attrs)| span(attrs).marker).cloned().collect();
+        if marker.is_empty() {
+            let x = hang[depth.min(hang.len() - 1)];
+            hang.truncate(depth + 1);
+            match runs.last_mut() {
+                Some(run) if run.x == x && run.list == (depth > 0) => (run.text.end, run.lines) = (line.end, run.lines + 1),
+                _ => runs.push(Run { text: line, lines: 1, x, list: depth > 0, gutter: None }),
+            }
+            continue;
+        }
+        // An item's first line: its bullet at the list's edge, its text after.
+        let body = line.start + marker.iter().map(|(text, _)| text.len()).sum::<usize>();
+        let (step, gutter) = shape_gutter(font_system, marker, setting, theme);
+        let depth = depth.max(1);
+        hang.resize(depth, step);
+        hang.push(step);
+        runs.push(Run { text: body..line.end, lines: 1, x: step, list: true, gutter: Some(gutter) });
+    }
+
+    let mut pieces = Vec::new();
+    let (mut width, mut height) = (0.0f32, 0.0f32);
+    let last = runs.len().saturating_sub(1);
+    for (i, run) in runs.into_iter().enumerate() {
+        let wrap_px = (setting.wrap_px - run.x).max(1.0);
+        let buffer = set_flow(font_system, spans, slice(run.text), wrap_px, setting, theme, setting.centered && !run.list);
+        if let Some(gutter) = run.gutter {
+            // On its text's baseline: the box can come from another face, and
+            // the text's first line can be a size larger.
+            let baseline = |buffer: &Buffer| buffer.layout_runs().next().filter(|run| !run.glyphs.is_empty()).map(|run| run.line_y);
+            let shift = baseline(&buffer).zip(baseline(&gutter)).map_or(0.0, |(text, bullet)| text - bullet);
+            width = width.max(buffer_extent(&gutter).0);
+            pieces.push(Piece { buffer: gutter, x: 0.0, y: height + shift, left: 0.0, gutter: true });
+        }
+        let (w, h) = buffer_extent(&buffer);
+        // A blank line it ends on, which a buffer makes no line of — where one
+        // buffer for all of it did, but at its very end.
+        let blank = if i == last { 0 } else { run.lines.saturating_sub(buffer.lines.len()) };
+        let blank = blank as f32 * setting.font_px() * LINE_HEIGHT;
+        width = width.max(run.x + w);
+        pieces.push(Piece { buffer, x: run.x, y: height, left: 0.0, gutter: false });
+        height += h + blank;
+    }
+    (pieces, (width, height))
+}
+
+/// A list item's bullet or box, laid out on a line of its own, and how far
+/// its item's text is set in: to just past its last glyph, the space after
+/// the bullet included, where the text started when the two were set on one
+/// line.
+fn shape_gutter(font_system: &mut FontSystem, parts: Vec<(&str, Attrs<'static>)>, setting: Setting, theme: &Theme) -> (f32, Buffer) {
     let font_px = setting.font_px();
     let mut buffer = Buffer::new(font_system, Metrics::new(font_px, font_px * LINE_HEIGHT));
-    buffer.set_size(font_system, Some(setting.wrap_px), None);
-    buffer.set_wrap(font_system, setting.wrap);
-    // Tagged with their span, so laid-out glyphs can be traced back to their
-    // style (bold/italic/mono) and a quote's lines given their bar.
-    let mut rich: Vec<(&str, Attrs)> = range
-        .clone()
-        .map(|i| (spans[i].text.as_str(), span_attrs(&spans[i], font_px, theme).metadata(i)))
-        .collect();
+    buffer.set_size(font_system, None, None);
+    buffer.set_wrap(font_system, Wrap::None);
+    buffer.set_rich_text(font_system, parts, &base_attrs(theme), Shaping::Advanced, Some(Align::Left));
+    buffer.shape_until_scroll(font_system, false);
+    let step = buffer.layout_runs().flat_map(|run| run.glyphs.iter()).map(|glyph| glyph.x + glyph.w).fold(0.0, f32::max);
+    (step, buffer)
+}
+
+/// The spans of a stretch of flowing text, each tagged with which it is —
+/// so laid-out glyphs can be traced back to their style (bold/italic/mono)
+/// and a quote's lines given their bar — and trimmed of the blank lines
+/// beside a table or an embed.
+fn flow_text<'s>(
+    spans: &'s [markdown::Span],
+    range: std::ops::Range<usize>,
+    setting: Setting,
+    theme: &Theme,
+    trim_start: bool,
+    trim_end: bool,
+) -> Vec<(&'s str, Attrs<'static>)> {
+    let font_px = setting.font_px();
+    let mut rich: Vec<(&str, Attrs)> =
+        range.map(|i| (spans[i].text.as_str(), span_attrs(&spans[i], font_px, theme).metadata(i))).collect();
     if trim_start {
         let blank = rich.iter().take_while(|(text, _)| text.trim_start_matches('\n').is_empty()).count();
         rich.drain(..blank);
@@ -1083,11 +1225,28 @@ fn flow_buffer(
             *text = text.trim_end_matches('\n');
         }
     }
-    // When centering, still left-align list items and code blocks (they read
-    // poorly centered). Worked out from the text as it's set, trimmed beside
-    // a table or an embed, so its lines are the buffer's.
-    let aligns = setting.centered.then(|| line_alignments(rich.iter().map(|(text, attrs)| (*text, &spans[attrs.metadata]))));
-    let base = if setting.centered { Align::Center } else { Align::Left };
+    rich
+}
+
+/// Flowing text set in one buffer, in a column `wrap_px` wide.
+fn set_flow(
+    font_system: &mut FontSystem,
+    spans: &[markdown::Span],
+    rich: Vec<(&str, Attrs<'static>)>,
+    wrap_px: f32,
+    setting: Setting,
+    theme: &Theme,
+    centered: bool,
+) -> Buffer {
+    let font_px = setting.font_px();
+    let mut buffer = Buffer::new(font_system, Metrics::new(font_px, font_px * LINE_HEIGHT));
+    buffer.set_size(font_system, Some(wrap_px), None);
+    buffer.set_wrap(font_system, setting.wrap);
+    // When centering, still left-align code blocks (they read poorly
+    // centered); a list is set apart, from the left. Worked out from the text
+    // as it's set, so its lines are the buffer's.
+    let aligns = centered.then(|| line_alignments(rich.iter().map(|(text, attrs)| (*text, &spans[attrs.metadata]))));
+    let base = if centered { Align::Center } else { Align::Left };
     buffer.set_rich_text(font_system, rich, &base_attrs(theme), Shaping::Advanced, Some(base));
     for (line, align) in buffer.lines.iter_mut().zip(aligns.into_iter().flatten()) {
         line.set_align(Some(align));
@@ -1202,7 +1361,8 @@ fn lay_out_table(
     let (width, height): (f32, f32) = (widths.iter().sum(), heights.iter().sum());
     for (cell, buffer, _, _) in shaped {
         let (column, row) = (usize::from(cell.column), usize::from(cell.row));
-        laid.pieces.push(Piece { buffer, x: lefts[column] + pad_x, y: tops[row] + pad_y });
+        let x = lefts[column] + pad_x;
+        laid.pieces.push(Piece { buffer, x, y: tops[row] + pad_y, left: x, gutter: false });
     }
 
     // A rule along every edge of every cell, the outer ones inside the table.
@@ -1277,10 +1437,10 @@ pub fn snapshot_markdown<'a>(
             );
         }
         let bar = quote_bar_color(&theme);
-        for piece in &laid.pieces {
+        for piece in laid.pieces.iter().filter(|piece| !piece.gutter) {
             for line in piece.buffer.layout_runs() {
                 if line.glyphs.iter().any(|g| spans.get(g.metadata).is_some_and(|s| s.quote)) {
-                    let x = offset_x + piece.x - QUOTE_BAR_INSET * k;
+                    let x = offset_x + piece.left - QUOTE_BAR_INSET * k;
                     let y = offset_y + piece.y + line.line_top;
                     fill_premultiplied(
                         &mut pixels,
@@ -1598,7 +1758,7 @@ fn shape_markdown_logical(
                             }),
                             task: span.and_then(|s| s.task),
                             quote: span.is_some_and(|s| s.quote),
-                            left: offset_x + piece.x,
+                            left: offset_x + piece.left,
                             embed: span.map_or(0, |s| s.embed),
                         });
                     }
@@ -1616,39 +1776,33 @@ fn shape_markdown_logical(
     })
 }
 
-/// Per-line alignment for the rendered Markdown: list items and code-block
-/// lines left-align (centered lists/code read poorly); headings and paragraphs
-/// stay centered. One entry per `\n`-delimited line, matching the buffer's
-/// lines.
+/// Per-line alignment for the rendered Markdown: code-block lines
+/// left-align (centered code reads poorly); headings and paragraphs stay
+/// centered. A list never comes here: it's set apart, from the left
+/// ([`flow_pieces`]). One entry per `\n`-delimited line, matching the
+/// buffer's lines.
 fn line_alignments<'a>(parts: impl IntoIterator<Item = (&'a str, &'a markdown::Span)>) -> Vec<Align> {
     let mut aligns = Vec::new();
     let mut has_content = false;
     let mut all_code = true;
-    let mut bullet = false;
-    let mut line_start = true;
 
-    let finish = |aligns: &mut Vec<Align>, has_content: bool, all_code: bool, bullet: bool| {
-        let left = bullet || (has_content && all_code);
-        aligns.push(if left { Align::Left } else { Align::Center });
+    let finish = |aligns: &mut Vec<Align>, has_content: bool, all_code: bool| {
+        aligns.push(if has_content && all_code { Align::Left } else { Align::Center });
     };
 
     for (text, span) in parts {
         for (i, part) in text.split('\n').enumerate() {
             if i > 0 {
-                finish(&mut aligns, has_content, all_code, bullet);
-                (has_content, all_code, bullet, line_start) = (false, true, false, true);
+                finish(&mut aligns, has_content, all_code);
+                (has_content, all_code) = (false, true);
             }
             if !part.is_empty() {
-                if line_start && part.trim_start().starts_with('\u{2022}') {
-                    bullet = true;
-                }
                 has_content = true;
                 all_code &= span.code;
-                line_start = false;
             }
         }
     }
-    finish(&mut aligns, has_content, all_code, bullet);
+    finish(&mut aligns, has_content, all_code);
     aligns
 }
 
@@ -1986,6 +2140,63 @@ mod measure_tests {
         assert!(height > at("After.").y - runs[0].y, "measured {height}");
     }
 
+    const TRIP: &str = "Before we go:\n\n- [ ] Book the 28 tram tour before the morning queue starts\n- [ ] Pack the adapter\n  and the spare cable\n    - Ask Ana whether the flat has one\n- Lisbon\n\nThen Porto.";
+
+    #[test]
+    fn a_list_items_lines_after_its_first_start_under_its_text() {
+        // A buffer has one wrap width and no hanging indent, so an item's
+        // second line went back under its box.
+        warm_up();
+        let theme = Theme::default();
+        let wrap = card_text_wrap(260.0);
+        let runs = with_layout(TRIP.into(), 260.0, 400.0, wrap, 17.0, theme, false, |layout| layout.runs.clone());
+        let at = |text: &str| {
+            runs.iter()
+                .find(|run| run.text.starts_with(text))
+                .unwrap_or_else(|| panic!("no run {text:?} in {:?}", runs.iter().map(|run| &run.text).collect::<Vec<_>>()))
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+        let boxes: Vec<&TextRun> = runs.iter().filter(|run| run.task.is_some()).collect();
+        let (edge, text) = (boxes[0].x, at("Book").x);
+        assert!(text > edge + 5.0, "the text is beside its box: {edge} {text}");
+        assert!(near(boxes[0].y, at("Book").y), "on its line");
+        // Wrapped, the first task's second line starts where its text does.
+        let second = runs.iter().find(|run| run.y > at("Book").y + 1.0 && run.y < at("Pack").y - 1.0).expect("the task wraps");
+        assert!(near(second.x, text), "wrapped: {} against {text}", second.x);
+        // Broken by a newline, likewise, a line below.
+        assert!(near(at("and the spare").x, at("Pack").x), "after a newline");
+        assert!(near(at("and the spare").y - at("Pack").y, 17.0 * LINE_HEIGHT), "the next line, no gap");
+        // A nested item keeps its indent, and hangs under its own text.
+        let bullets: Vec<&TextRun> = runs.iter().filter(|run| run.text.trim_start().starts_with('\u{2022}')).collect();
+        assert!(near(bullets[0].x, edge) && bullets[0].text.starts_with("    "), "{:?}", bullets[0]);
+        assert!(at("Ask Ana").x > at("Pack").x + 5.0, "set in further than its parent");
+        // Back at the top level, the edge; a bullet's text beside a bullet,
+        // which is narrower than a box.
+        assert!(near(bullets[1].x, edge) && at("Lisbon").x > edge + 5.0, "back at the top level");
+        assert!(near(at("Then Porto.").x, edge) && near(at("Before we go:").x, edge), "text in no list at the edge");
+        // A blank line before and after the list, as there always was.
+        assert!(near(at("Book").y - at("Before we go:").y, 2.0 * 17.0 * LINE_HEIGHT), "a blank line before it");
+        assert!(at("Then Porto.").y - at("Lisbon").y > 1.5 * 17.0 * LINE_HEIGHT, "and after it");
+        // Measuring lays it out as drawing does.
+        let (_, height) = measure_markdown(TRIP, wrap, 17.0, &theme);
+        assert!(near(height, at("Then Porto.").y + 17.0 * LINE_HEIGHT - runs[0].y), "measured {height}");
+    }
+
+    #[test]
+    fn a_list_in_a_quote_has_its_bar_at_the_quotes_edge() {
+        // Its text is set in, and the bar stands left of the block, not of
+        // the item's text.
+        warm_up();
+        let theme = Theme::default();
+        let text = "> - a quoted item long enough to run on to a second line\n> - short";
+        let wrap = card_text_wrap(220.0);
+        let runs = with_layout(text.into(), 220.0, 300.0, wrap, 17.0, theme, false, |layout| layout.runs.clone());
+        let quoted: Vec<&TextRun> = runs.iter().filter(|run| run.quote).collect();
+        let edge = quoted.iter().map(|run| run.x).fold(f32::MAX, f32::min);
+        assert!(quoted.len() >= 4, "{quoted:?}");
+        assert!(quoted.iter().all(|run| (run.left - edge).abs() < 0.5), "{quoted:?}");
+    }
+
     #[test]
     fn a_table_too_wide_for_its_card_shares_the_room_out() {
         warm_up();
@@ -2302,6 +2513,8 @@ mod measure_tests {
             embed: 0,
             embedded: None,
             simple: false,
+            list: 0,
+            marker: false,
         };
         let (prose, code) = (span(false), span(true));
         assert_eq!(span_attrs(&prose, 17.0, &theme).font_features.features, SINGLE_STOREY_A);

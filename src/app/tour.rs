@@ -3649,6 +3649,44 @@ fn long_cards() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A list item that runs on to a second line — wrapped, or after a newline
+/// — starts it under its text, not under its bullet or box; a nested item
+/// keeps its indent; and a loose list's items, a blank line apart in the
+/// source, stand a blank line apart, as paragraphs do. Drawn from bitmaps,
+/// then live under the find bar, whose highlight has to land on the word.
+fn wrapped_lists() {
+    let board = |_: &ColorTheme| {
+        use thinkboard_core::fixtures::node;
+        let card = |id: &str, text: &str, (x, y, width, height): (f32, f32, f32, f32)| CanvasNode {
+            text: Some(text.to_owned()),
+            x,
+            y,
+            width,
+            height,
+            ..node(id)
+        };
+        let tasks = "## Before we go\n\n- [x] Call Ana about the flat, and whether the keys can be left at the café downstairs\n- [ ] Book the 28 tram tour before the morning queue\n- [ ] Pack the adapter\n  and the spare cable\n    - [ ] Ask whether the flat has one already";
+        let bullets = "## Lisbon\n\n- Three days in late March, before the jacarandas flower\n    - Alfama on the first evening, fado booked for half past nine\n        - Bring cash: the smaller houses don't take cards\n- Porto after, by the train from Santa Apolónia\n\nBack on the Thursday.";
+        let numbered = "1. Land at 14:05 and take the red line from the airport to Saldanha\n\n2. Check in, then walk down the Avenida to the river\n\n3. Dinner";
+        let quoted = "> - Pastéis at Manteigaria, not Belém: the queue is a quarter of the length\n> - Cash for the tram\n\nAna's advice, mostly.";
+        CanvasDocument {
+            nodes: vec![
+                card("tasks", tasks, (0.0, 0.0, 300.0, 300.0)),
+                card("bullets", bullets, (340.0, 0.0, 300.0, 300.0)),
+                card("numbered", numbered, (0.0, 340.0, 300.0, 210.0)),
+                card("quoted", quoted, (340.0, 340.0, 300.0, 210.0)),
+            ],
+            edges: vec![],
+            extra: serde_json::Map::new(),
+        }
+    };
+    let mut tour = Tour::new("wrapped_lists", first_launch(board));
+    tour.shot("lists");
+    tour.chord(Modifiers::COMMAND, "f");
+    tour.type_text("spare");
+    tour.shot("found-on-a-second-line");
+}
+
 /// Ticking tasks off by their boxes: on a card not yet selected, a nested
 /// one, and undo; a click on the words, two quick clicks on a box and a drag
 /// that starts on one, none of which may tick anything.
@@ -4673,6 +4711,7 @@ const SCENES: &[(&str, fn())] = &[
     ("double_click_to_add", double_click_to_add),
     ("editing", editing),
     ("tasks", tasks),
+    ("wrapped_lists", wrapped_lists),
     ("overlapping", overlapping),
     ("settings", settings),
     ("wayland_summon", wayland_summon),

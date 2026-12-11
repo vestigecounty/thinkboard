@@ -64,6 +64,13 @@ pub struct Span {
     /// embedded from — is simple enough to centre ([`is_simple`]). An
     /// embedded note is aligned by its own, as it would be on a card.
     pub simple: bool,
+    /// How many list items deep it is: 0 outside a list, 1 in an item, 2 in
+    /// an item nested in one. An item's lines after its first — wrapped, or
+    /// broken by a newline — hang under its text, not under its bullet.
+    pub list: u8,
+    /// Part of a list item's bullet or box, or the indent before it: what
+    /// the item's first line starts with, which its text is set beside.
+    pub marker: bool,
 }
 
 /// Where a span sits in a table. Cells come in reading order — the header row,
@@ -148,6 +155,9 @@ fn document(source: &str, embeds: &Embeds, open: &mut Vec<String>) -> Vec<Span> 
     let mut embeds_met = 0u16;
     let mut heading = 0u8;
     let mut list_depth = 0usize;
+    // List items open, the innermost's depth: what each span is stamped
+    // with (`Span::list`).
+    let mut items = 0u8;
     let mut quote_depth = 0usize;
     // Inside a ticked task item, whose text is set back like a quote's.
     let mut task_done = false;
@@ -159,8 +169,6 @@ fn document(source: &str, embeds: &Embeds, open: &mut Vec<String>) -> Vec<Span> 
     // Tasks met so far: the next box's number, counted as `toggle_task`
     // counts them.
     let mut tasks = 0u16;
-    // A nested list just ended, its last item's line with it.
-    let mut nested_ended = false;
 
     let plain =
         |text: &str, code: bool, bold: bool, italic: bool, heading: u8, url: Option<String>| Span {
@@ -180,6 +188,8 @@ fn document(source: &str, embeds: &Embeds, open: &mut Vec<String>) -> Vec<Span> 
             embed: 0,
             embedded: None,
             simple: false,
+            list: 0,
+            marker: false,
         };
     // A wikilink's text, which reads as a link and names a note.
     let wiki = |text: &str, note: &str, bold: bool, italic: bool, heading: u8| Span {
@@ -187,14 +197,14 @@ fn document(source: &str, embeds: &Embeds, open: &mut Vec<String>) -> Vec<Span> 
         note: Some(note.to_owned()),
         ..plain(text, false, bold, italic, heading, None)
     };
-    // Quote, done-task and table-cell styling is a property of where a span
-    // falls, so it is stamped on here rather than threaded through every
-    // constructor. A macro, not a closure: a closure would hold `out` for the
-    // whole loop, and a task marker has to reach back into it.
-    fn add(out: &mut Vec<Span>, span: Span, quote: bool, muted: bool, cell: Option<Cell>) {
+    // Quote, done-task, table-cell and list-item styling is a property of
+    // where a span falls, so it is stamped on here rather than threaded
+    // through every constructor. A macro, not a closure: a closure would hold
+    // `out` for the whole loop, and a task marker has to reach back into it.
+    fn add(out: &mut Vec<Span>, span: Span, quote: bool, muted: bool, cell: Option<Cell>, list: u8) {
         if !span.text.is_empty() {
             let bold = span.bold || cell.is_some_and(|cell| cell.header);
-            out.push(Span { quote, muted: span.muted || muted, cell, bold, ..span });
+            out.push(Span { quote, muted: span.muted || muted, cell, bold, list, ..span });
         }
     }
 
@@ -210,9 +220,12 @@ fn document(source: &str, embeds: &Embeds, open: &mut Vec<String>) -> Vec<Span> 
         }
         let (quoted, set_back) = (quote_depth > 0, quote_depth > 0 || task_done);
         let cell = table.as_ref().map(Table::cell);
+        // Stamped with the items open when it's pushed, not when the event
+        // began: an item's bullet is inside it, and so is the line break
+        // that ends it.
         macro_rules! push {
             ($span:expr) => {
-                add(&mut out, $span, quoted, set_back, cell)
+                add(&mut out, $span, quoted, set_back, cell, items)
             };
         }
         match event {
@@ -272,8 +285,9 @@ fn document(source: &str, embeds: &Embeds, open: &mut Vec<String>) -> Vec<Span> 
                 }
                 Tag::BlockQuote(_) => quote_depth += 1,
                 Tag::Item => {
+                    items = items.saturating_add(1);
                     let indent = "    ".repeat(list_depth.saturating_sub(1));
-                    push!(plain(&format!("{indent}\u{2022} "), false, false, false, 0, None));
+                    push!(Span { marker: true, ..plain(&format!("{indent}\u{2022} "), false, false, false, 0, None) });
                 }
                 Tag::Table(aligns) => {
                     table = Some(Table { id: tables, aligns, row: 0, column: 0, header: false });
@@ -321,6 +335,8 @@ fn document(source: &str, embeds: &Embeds, open: &mut Vec<String>) -> Vec<Span> 
                                 embed: 0,
                                 embedded: None,
                                 simple: false,
+                                list: 0,
+                                marker: false,
                             });
                         }
                     }
@@ -328,23 +344,26 @@ fn document(source: &str, embeds: &Embeds, open: &mut Vec<String>) -> Vec<Span> 
                 }
                 TagEnd::Item => {
                     task_done = false;
-                    // An item that ended on a nested list has ended its line
-                    // already, with that list's last item.
-                    let ended = std::mem::take(&mut nested_ended)
-                        && out.last().is_some_and(|s| s.text.ends_with('\n'));
-                    if !ended {
+                    // An item whose text has ended its line already — on a
+                    // nested list's last item, or on a paragraph, as a loose
+                    // list's items are — adds no break of its own. Added, a
+                    // loose list's items stood two blank lines apart, twice
+                    // the gap between paragraphs.
+                    if line_breaks(&out) == 0 {
                         push!(plain("\n", false, false, false, 0, None));
                     }
+                    items = items.saturating_sub(1);
                 }
                 TagEnd::BlockQuote(_) => quote_depth = quote_depth.saturating_sub(1),
                 TagEnd::List(_) => {
                     list_depth = list_depth.saturating_sub(1);
-                    // Only the outermost list closes a block; a nested one
-                    // hands back to the item it's in.
+                    // Only the outermost list closes a block, a blank line
+                    // after it — which a loose list's last paragraph has
+                    // left already; a nested one hands back to the item
+                    // it's in.
                     if list_depth == 0 {
-                        push!(plain("\n", false, false, false, 0, None));
-                    } else {
-                        nested_ended = true;
+                        let breaks = "\n".repeat(2usize.saturating_sub(line_breaks(&out)));
+                        push!(plain(&breaks, false, false, false, 0, None));
                     }
                 }
                 TagEnd::Paragraph => push!(plain("\n\n", false, false, false, 0, None)),
@@ -461,6 +480,20 @@ fn embedded(target: &str, embeds: &Embeds, open: &mut Vec<String>, in_cell: bool
     Some(spans)
 }
 
+/// How many line breaks the spans so far end on, counted across spans: a
+/// line ended is one, a blank line after it two.
+fn line_breaks(out: &[Span]) -> usize {
+    let mut breaks = 0;
+    for span in out.iter().rev() {
+        let text = span.text.trim_end_matches('\n');
+        breaks += span.text.len() - text.len();
+        if !text.is_empty() {
+            break;
+        }
+    }
+    breaks
+}
+
 /// A line an embed shows in place of its note: set back, in italics.
 fn aside(text: String) -> Span {
     Span {
@@ -480,6 +513,8 @@ fn aside(text: String) -> Span {
         embed: 0,
         embedded: None,
         simple: true,
+        list: 0,
+        marker: false,
     }
 }
 
@@ -818,6 +853,31 @@ mod tests {
         assert_eq!(boxes, [("\u{25A1} ", Some(0)), ("\u{2611} ", Some(1)), ("\u{25A1} ", Some(2))]);
         assert!(text_of(&spans).contains("    \u{2611} passport"), "the nested box keeps its indent, before it");
         assert!(spans.iter().filter(|s| s.task.is_none()).all(|s| !s.text.contains('\u{25A1}')));
+    }
+
+    #[test]
+    fn a_loose_list_is_spaced_as_paragraphs_are() {
+        // A blank line between items is how Markdown asks for room between
+        // them: one blank line, as between paragraphs. Its paragraph and its
+        // item each ended a line, and they stood two apart.
+        assert_eq!(text_of(&parse("- a\n\n- b\n\nAfter")), "\u{2022} a\n\n\u{2022} b\n\nAfter");
+        assert_eq!(text_of(&parse("- a\n\n  more\n- b")), "\u{2022} a\n\nmore\n\n\u{2022} b");
+        assert_eq!(text_of(&parse("- [ ] a\n\n- [x] b")), "\u{25A1} a\n\n\u{2611} b");
+        // A tight one is as it was, with a blank line after it.
+        assert_eq!(text_of(&parse("- a\n- b\n\nAfter")), "\u{2022} a\n\u{2022} b\n\nAfter");
+        assert_eq!(text_of(&parse("- a\n    - b\n\nAfter")), "\u{2022} a\n    \u{2022} b\n\nAfter");
+    }
+
+    #[test]
+    fn an_items_spans_say_how_deep_it_is_and_which_are_its_bullet() {
+        // What the layout hangs an item's lines by: its text set beside its
+        // bullet, and the lines it runs on to under its text.
+        let spans = parse("Trip\n\n- [ ] pack\n  the bag\n    - passport\n- go\n\nAfter");
+        let at = |text: &str| spans.iter().find(|s| s.text == text).unwrap_or_else(|| panic!("no {text:?}"));
+        let depths = ["Trip", "pack", "the bag", "passport", "go", "After"].map(|text| at(text).list);
+        assert_eq!(depths, [0, 1, 1, 2, 1, 0]);
+        let markers: Vec<&str> = spans.iter().filter(|s| s.marker).map(|s| s.text.as_str()).collect();
+        assert_eq!(markers, ["\u{25A1} ", "    \u{2022} ", "\u{2022} "]);
     }
 
     #[test]

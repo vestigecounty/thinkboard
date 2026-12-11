@@ -220,6 +220,23 @@ parser marks a cell's spans with where it sits (`markdown::Cell`); the iOS
 bindings, which draw spans as text, get them back as rows (`flatten_tables`).
 The grid's rules are drawn like the quote bars: before the clip, by arithmetic.
 
+**A list item hangs.** Its lines after its first — wrapped, or after a
+newline — start under its text, not back under its bullet or box, as
+Obsidian sets them; a buffer has no hanging indent, so an item's text is laid
+out in a buffer of its own, a column narrower, beside its bullet in another
+(`text_raster::flow_pieces`), the bullet on its text's baseline. The parser
+says which spans are in an item, how deep, and which are its bullet
+(`Span::list`, `Span::marker`); a nested item keeps the indent the parser
+gives it. A blank line a buffer ends on is counted back in, since cosmic-text
+makes no line of a last newline. Text with no list in it is one buffer, as
+before. A line typed straight after an item, with no blank line, is part of
+it in Markdown, and hangs under it too. Room between items is the source's
+to ask for, as in Obsidian: a tight list has none, its bullets telling its
+items apart, and a loose one — a blank line between its items — stands them
+a blank line apart, as paragraphs are. Its item and the paragraph in it each
+ended a line, and stood them two apart, until an item that has ended its
+line already added none of its own (`markdown::line_breaks`).
+
 ## Drawing inside a clip
 
 **A mesh filled inside `frame.with_clip` is painted over by the parent's own
@@ -1263,7 +1280,8 @@ gaps with dummy nodes. Ours come from the file.
   left-aligns per `center_card_text` — a text card's, a note card's note, a
   note embedded in either — by one rule, with nothing richer than plain
   paragraphs centred and lists and code always read from the left
-  (`markdown::is_simple`, `line_alignments`). Keep new kinds consistent with
+  (`markdown::is_simple`; code by `line_alignments`, a list set apart by
+  `flow_pieces`). Keep new kinds consistent with
   whichever of the two they resemble, and add no rule of their own.
 
 ## Embeds and wikilinks
