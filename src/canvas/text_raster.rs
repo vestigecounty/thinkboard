@@ -2646,9 +2646,12 @@ mod measure_tests {
 
     #[test]
     fn a_tasks_box_is_drawn_the_texts_size_on_its_line() {
-        // Square, as tall as the text is set, inside its line, and its text
-        // a gap after it — ticked or not; its run, where it stands, is what
-        // a click ticks it by, and isn't drawn as text.
+        // Square, as tall as the text is set, on its line, and its text a
+        // gap after it — ticked or not; its run, where it stands, is what a
+        // click ticks it by, and isn't drawn as text. On its line by its
+        // middle: a face whose baseline sits low in the line, as Segoe UI's
+        // does, has less than the fifth of a box under it that the box
+        // stands below it, and the box runs a hair past the line.
         warm_up();
         let theme = Theme::default();
         let text = "- [ ] Pack the bag\n- [x] Book the flat";
@@ -2660,9 +2663,11 @@ mod measure_tests {
         for (task_box, words) in boxes.iter().zip([at("Pack"), at("Book")]) {
             let rect = task_box.rect;
             assert!(near(rect.width, 17.0) && near(rect.height, 17.0), "{rect:?}");
-            assert!(rect.y >= words.y && rect.y + rect.height <= words.y + 17.0 * LINE_HEIGHT, "on its line: {rect:?} {words:?}");
+            let middle = rect.y + rect.height / 2.0;
+            assert!(middle > words.y && middle < words.y + 17.0 * LINE_HEIGHT, "on its line: {rect:?} {words:?}");
             assert!(near(words.x, rect.x + 17.0 * (1.0 + BOX_GAP)), "its text a gap after it");
         }
+        assert!(boxes[0].rect.y + boxes[0].rect.height < boxes[1].rect.y, "a line's box clear of the next's: {boxes:?}");
         let targets: Vec<&TextRun> = runs.iter().filter(|run| run.task_box).collect();
         assert_eq!(targets.iter().map(|run| run.task).collect::<Vec<_>>(), [Some(0), Some(1)]);
         assert!(targets.iter().zip(&boxes).all(|(run, b)| near(run.x, b.rect.x) && near(run.width, b.rect.width) && run.marker));
