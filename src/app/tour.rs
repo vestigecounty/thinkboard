@@ -3713,6 +3713,11 @@ fn tasks() {
     let text = |tour: &Tour| tour.app.nodes[0].text.clone().unwrap_or_default();
     tour.shot("start");
 
+    // Under the pointer, a box rings, as a vault's Primary theme rings one.
+    tour.move_to(task_box(&tour, 0, 3));
+    tour.wait(Duration::from_millis(250));
+    tour.shot("a-box-under-the-pointer");
+
     tour.hand_click(task_box(&tour, 0, 1));
     assert!(text(&tour).contains("- [x] Rail passes"), "the first click ticks it: {:?}", text(&tour));
     assert_eq!(tour.app.selected, [0], "and selects the card, as any click on it does");

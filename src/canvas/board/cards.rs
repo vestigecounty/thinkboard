@@ -517,6 +517,7 @@ impl Board<'_> {
                     self.draw_quote_bars(frame, scrolled, rect, text, FONT_SIZE, wrap, alpha);
                     self.draw_table_rules(frame, scrolled, rect, text, FONT_SIZE, wrap, alpha);
                     self.draw_embed_bars(frame, scrolled, rect, text, FONT_SIZE, wrap, alpha);
+                    self.draw_task_boxes(frame, scrolled, rect, text, FONT_SIZE, wrap, alpha);
                     frame.with_clip(rect, |clipped| {
                         self.draw_markdown_live(clipped, scrolled, text, FONT_SIZE, wrap, alpha, highlight);
                     });
@@ -538,6 +539,11 @@ impl Board<'_> {
                         .flatten()
                         .filter(|staged| fits(&&staged.snapshot));
                     if let Some(snapshot) = active {
+                        // A task's box is never in the bitmap: drawn here, it
+                        // shows ticked at once, over the bitmap till the next
+                        // one is made (`App::toggle_task`). An image is drawn
+                        // over a mesh, and is clear where the box stands.
+                        self.draw_task_boxes(frame, rect, rect, text, FONT_SIZE, wrap, alpha);
                         // Current bitmap; a re-rasterized one cross-fades in over it.
                         let mut image = canvas::Image::new(snapshot.handle.clone());
                         image.opacity = alpha;
@@ -561,6 +567,7 @@ impl Board<'_> {
                         self.draw_quote_bars(frame, rect, rect, text, FONT_SIZE, wrap, alpha);
                         self.draw_table_rules(frame, rect, rect, text, FONT_SIZE, wrap, alpha);
                         self.draw_embed_bars(frame, rect, rect, text, FONT_SIZE, wrap, alpha);
+                        self.draw_task_boxes(frame, rect, rect, text, FONT_SIZE, wrap, alpha);
                         // Clip to the card so text that overflows a manually-undersized
                         // node doesn't spill past its border (the raster path is already
                         // node-sized, so it clips on its own).
@@ -664,8 +671,8 @@ impl Board<'_> {
         let body = Rectangle { y: rect.y + offset, height: (rect.height - offset).max(0.0), ..rect };
         let scroll = if self.scrollable(node) { self.node_scroll_offset(node) } else { 0.0 };
         let origin = Rectangle { y: body.y - scroll * zoom, height: 0.0, ..rect };
-        // A note's quote bars, table rules and embeds' bars go before the
-        // clip, clipped by arithmetic, as a text card's do: filled inside
+        // A note's quote bars, table rules, embeds' bars and tasks' boxes go
+        // before the clip, clipped by arithmetic, as a text card's do: filled inside
         // it, they'd be painted over by the card. See `draw_search_hits`.
         if node.node_kind() == NodeKind::Note
             && !editing
@@ -676,6 +683,7 @@ impl Board<'_> {
             self.draw_quote_bars(frame, origin, body, text, FONT_SIZE, wrap, alpha);
             self.draw_table_rules(frame, origin, body, text, FONT_SIZE, wrap, alpha);
             self.draw_embed_bars(frame, origin, body, text, FONT_SIZE, wrap, alpha);
+            self.draw_task_boxes(frame, origin, body, text, FONT_SIZE, wrap, alpha);
         }
         frame.with_clip(rect, |clipped| match node.node_kind() {
             NodeKind::Link => self.draw_link_card(clipped, node, rect, alpha),
@@ -922,6 +930,10 @@ impl Board<'_> {
                 };
 
                 for (index, run) in runs.iter().enumerate() {
+                    // Drawn as a shape, before the clip (`draw_task_boxes`).
+                    if run.task_box {
+                        continue;
+                    }
                     let mut font = crate::UI_FONT;
                     // Match the raster path: body/bold use the theme's declared
                     // weights (a face is synthesized at each in `startup::run`).
@@ -1117,6 +1129,243 @@ impl Board<'_> {
                 }
             },
         );
+    }
+
+    /// Draws the box of each of a card's tasks, over its text whether that's
+    /// a bitmap or live (`text_raster::task_box_shapes`). Before the clip and
+    /// clipped by arithmetic, like the rules: each outline cut to the card
+    /// where it crosses its edge, on a card that scrolls.
+    #[allow(clippy::too_many_arguments)] // mirrors `draw_table_rules`'
+    pub(super) fn draw_task_boxes(
+        &self,
+        frame: &mut Frame,
+        rect: Rectangle,
+        card: Rectangle,
+        text: CardText,
+        font_size: f32,
+        wrap_width: f32,
+        alpha: f32,
+    ) {
+        use crate::text_raster::{BoxInk, task_box_colors, task_box_shapes};
+        if !text.may_hold('[') {
+            return; // no task, no layout to fetch
+        }
+        let zoom = self.camera.zoom;
+        let colors = task_box_colors(self.theme);
+        crate::text_raster::with_markdown_boxes(
+            text,
+            rect.width / zoom,
+            rect.height / zoom,
+            wrap_width,
+            font_size,
+            *self.theme,
+            self.config.center_card_text,
+            |boxes| {
+                for task_box in boxes {
+                    let at = Rectangle::new(
+                        Point::new(rect.x + task_box.rect.x * zoom, rect.y + task_box.rect.y * zoom),
+                        Size::new(task_box.rect.width * zoom, task_box.rect.height * zoom),
+                    );
+                    if !at.intersects(&card) {
+                        continue;
+                    }
+                    for (ink, outlines) in task_box_shapes(at, task_box.ticked, self.theme.checkbox_radius, zoom, 1.0) {
+                        let color = match ink {
+                            BoxInk::Border => colors.border,
+                            BoxInk::Fill => colors.fill,
+                            BoxInk::Tick => colors.tick,
+                        };
+                        fill_outlines(frame, &outlines, card, Color { a: color.a * alpha, ..color });
+                    }
+                }
+            },
+        );
+    }
+
+    /// Rings a task's box under the pointer, and one it's just left, as a
+    /// vault's Primary theme does its own: a shade that grows out round the
+    /// box as the pointer comes onto it and back in as it goes, an open
+    /// box's outline brightening with it. In the uncached overlay, which
+    /// draws a frame for each step of it.
+    pub(super) fn draw_box_hover(&self, frame: &mut Frame, hover: &BoxHover, now: Instant) {
+        use crate::text_raster::{BoxInk, task_box_colors, task_box_ring, task_box_shapes};
+        let grown = hover.grown(now, self.config.anim_secs(BOX_RING_GROW));
+        if grown <= 0.0 {
+            return;
+        }
+        let Some(node) = self.nodes.get(hover.index) else {
+            return;
+        };
+        if !node.is_text() || self.editing == Some(hover.index) {
+            return;
+        }
+        let zoom = self.camera.zoom;
+        let card = self.node_screen_rect(hover.index, node);
+        let at = self.node_text_frame(node, card);
+        let wrap = crate::text_raster::card_text_wrap(node.width);
+        let task_box = crate::text_raster::with_markdown_boxes(
+            self.laid_text(node),
+            at.width / zoom,
+            at.height / zoom,
+            wrap,
+            FONT_SIZE,
+            *self.theme,
+            self.config.center_card_text,
+            |boxes| boxes.iter().find(|b| b.task == Some(hover.task)).copied(),
+        );
+        let Some(task_box) = task_box else {
+            return;
+        };
+        let rect = Rectangle::new(
+            Point::new(at.x + task_box.rect.x * zoom, at.y + task_box.rect.y * zoom),
+            Size::new(task_box.rect.width * zoom, task_box.rect.height * zoom),
+        );
+        let colors = task_box_colors(self.theme);
+        let radius = self.theme.checkbox_radius;
+        let ring = task_box_ring(rect, radius, zoom, BOX_RING * zoom * grown);
+        fill_outlines(frame, &ring, card, Color { a: colors.ring.a * grown, ..colors.ring });
+        if !task_box.ticked {
+            for (ink, outlines) in task_box_shapes(rect, false, radius, zoom, 1.0) {
+                if ink == BoxInk::Border {
+                    fill_outlines(frame, &outlines, card, Color { a: grown, ..colors.hover });
+                }
+            }
+        }
+    }
+}
+
+/// How far the ring round a task's box under the pointer grows, in world
+/// units, and how long it takes to: Primary's 3px, over Obsidian's .15s.
+const BOX_RING: f32 = 3.0;
+pub(super) const BOX_RING_GROW: f32 = 0.15;
+
+/// A task's box under the pointer, or one it's left: the ring round it
+/// grows from `from` as `since`, or shrinks from it as `leaving`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoxHover {
+    pub(super) index: usize,
+    pub(super) task: u16,
+    pub(super) since: Instant,
+    pub(super) from: f32,
+    pub(super) leaving: bool,
+}
+
+impl BoxHover {
+    /// How far along its ring is, 0 to 1, in time: where one turned round
+    /// mid-way starts back from.
+    pub(super) fn progress(&self, now: Instant, secs: f32) -> f32 {
+        let step = now.saturating_duration_since(self.since).as_secs_f32() / secs;
+        if self.leaving { (self.from - step).max(0.0) } else { (self.from + step).min(1.0) }
+    }
+
+    /// How far its ring has grown, 0 to 1, eased in and out as CSS's
+    /// `ease-in-out` does, near enough.
+    pub(super) fn grown(&self, now: Instant, secs: f32) -> f32 {
+        let t = self.progress(now, secs);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    /// Whether its ring is still growing or shrinking.
+    pub(super) fn moving(&self, now: Instant, secs: f32) -> bool {
+        let t = self.progress(now, secs);
+        if self.leaving { t > 0.0 } else { t < 1.0 }
+    }
+}
+
+/// Fills `outlines` by the even-odd rule, each cut to `clip`.
+fn fill_outlines(frame: &mut Frame, outlines: &[Vec<(f32, f32)>], clip: Rectangle, color: Color) {
+    let outlines: Vec<_> = outlines.iter().map(|outline| clip_polygon(outline, clip)).filter(|o| o.len() >= 3).collect();
+    if outlines.is_empty() {
+        return;
+    }
+    let path = Path::new(|path| {
+        for outline in &outlines {
+            path.move_to(Point::new(outline[0].0, outline[0].1));
+            for &(x, y) in &outline[1..] {
+                path.line_to(Point::new(x, y));
+            }
+            path.close();
+        }
+    });
+    frame.fill(&path, Fill { style: Style::Solid(color), rule: canvas::fill::Rule::EvenOdd });
+}
+
+/// `outline` cut to `rect` (Sutherland–Hodgman, one edge of the rectangle at
+/// a time). An outline that isn't convex comes back with edges along the
+/// rectangle's side, which fill nothing.
+fn clip_polygon(outline: &[(f32, f32)], rect: Rectangle) -> Vec<(f32, f32)> {
+    let (left, top, right, bottom) = (rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
+    // Each edge: whether a point is inside it, and where a segment crosses it.
+    type Inside = fn((f32, f32), f32) -> bool;
+    let edges: [(Inside, f32, bool); 4] = [
+        (|p, at| p.0 >= at, left, true),
+        (|p, at| p.0 <= at, right, true),
+        (|p, at| p.1 >= at, top, false),
+        (|p, at| p.1 <= at, bottom, false),
+    ];
+    let mut points = outline.to_vec();
+    for (inside, at, vertical) in edges {
+        if points.is_empty() {
+            break;
+        }
+        let cross = |a: (f32, f32), b: (f32, f32)| {
+            if vertical {
+                let t = (at - a.0) / (b.0 - a.0);
+                (at, a.1 + (b.1 - a.1) * t)
+            } else {
+                let t = (at - a.1) / (b.1 - a.1);
+                (a.0 + (b.0 - a.0) * t, at)
+            }
+        };
+        let input = std::mem::take(&mut points);
+        let mut previous = input[input.len() - 1];
+        for &point in &input {
+            match (inside(point, at), inside(previous, at)) {
+                (true, true) => points.push(point),
+                (true, false) => points.extend([cross(previous, point), point]),
+                (false, true) => points.push(cross(previous, point)),
+                (false, false) => {}
+            }
+            previous = point;
+        }
+    }
+    points
+}
+
+#[cfg(test)]
+mod clip_tests {
+    use super::{BoxHover, clip_polygon};
+    use iced::{Point, Rectangle, Size};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_boxs_ring_grows_and_turned_round_goes_back_from_where_it_got() {
+        let start = Instant::now();
+        let secs = 0.15;
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let coming = BoxHover { index: 0, task: 0, since: start, from: 0.0, leaving: false };
+        assert_eq!(coming.grown(start, secs), 0.0);
+        assert!(coming.moving(at(100), secs) && !coming.moving(at(150), secs));
+        assert_eq!(coming.grown(at(200), secs), 1.0);
+        // Left half-way, it shrinks from half-way, and is gone the sooner.
+        let half = coming.progress(at(75), secs);
+        let going = BoxHover { since: at(75), from: half, leaving: true, ..coming };
+        assert!((going.grown(at(75), secs) - coming.grown(at(75), secs)).abs() < 1e-6, "no jump");
+        assert!(going.moving(at(140), secs) && !going.moving(at(151), secs));
+    }
+
+    #[test]
+    fn an_outline_is_cut_to_the_card() {
+        let card = Rectangle::new(Point::new(0.0, 0.0), Size::new(10.0, 10.0));
+        let square = [(-5.0, 5.0), (5.0, 5.0), (5.0, 15.0), (-5.0, 15.0)];
+        let cut = clip_polygon(&square, card);
+        let area = cut.iter().zip(cut.iter().cycle().skip(1)).map(|(a, b)| a.0 * b.1 - b.0 * a.1).sum::<f32>().abs() / 2.0;
+        assert!((area - 25.0).abs() < 1e-3, "{cut:?}");
+        assert!(cut.iter().all(|&(x, y)| (0.0..=10.0).contains(&x) && (0.0..=10.0).contains(&y)));
+        // Wholly inside, as it was; wholly outside, nothing.
+        let inside = [(1.0, 1.0), (2.0, 1.0), (2.0, 2.0)];
+        assert_eq!(clip_polygon(&inside, card), inside);
+        assert!(clip_polygon(&[(20.0, 20.0), (30.0, 20.0), (30.0, 30.0)], card).is_empty());
     }
 }
 

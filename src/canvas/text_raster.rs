@@ -901,6 +901,8 @@ impl Setting {
 /// A card's Markdown laid out at one scale.
 struct Laid {
     pieces: Vec<Piece>,
+    /// Each task's box, drawn rather than set.
+    boxes: Vec<LaidBox>,
     /// Table rules, at the layout's scale, relative to its top-left.
     rules: Vec<iced::Rectangle>,
     /// The bar down the side of each embed, likewise.
@@ -922,10 +924,51 @@ struct Piece {
     /// of: a list item's text is set in from it, and an embedded note's
     /// block from the card's.
     left: f32,
-    /// A list item's bullet or box, beside its text: the line's bar is its
-    /// text's to draw.
+    /// A list item's bullet or number, beside its text: the line's bar is
+    /// its text's to draw.
     gutter: bool,
 }
+
+/// A task's box, as laid out: square, as tall as the text is set, standing
+/// on its line as Obsidian's does. At the layout's scale, from its top-left.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TaskBox {
+    pub rect: iced::Rectangle,
+    pub ticked: bool,
+    /// The task it is (`markdown::Span::task`): none in an embedded note.
+    pub task: Option<u16>,
+}
+
+/// A [`TaskBox`] as [`lay_out`] places it, with what its click target —
+/// a run, as any other part of the text — is made from.
+#[derive(Debug, Clone, Copy)]
+struct LaidBox {
+    task_box: TaskBox,
+    /// The span it's drawn for (`markdown::Span::task_box`).
+    span: usize,
+    /// The top of its line, and the size of the text on it.
+    line_top: f32,
+    size: f32,
+    /// The left edge of its block, as [`Piece::left`].
+    left: f32,
+}
+
+impl LaidBox {
+    /// Set further over and down, as a block it's in is.
+    fn moved(self, dx: f32, dy: f32) -> Self {
+        let rect = iced::Rectangle { x: self.task_box.rect.x + dx, y: self.task_box.rect.y + dy, ..self.task_box.rect };
+        LaidBox { task_box: TaskBox { rect, ..self.task_box }, line_top: self.line_top + dy, left: self.left + dx, ..self }
+    }
+}
+
+/// How far below the baseline a task's box stands, and the room after it
+/// before its text, in ems — Obsidian's `top: .2em` and
+/// `margin-inline-end: .6em`.
+const BOX_DROP: f32 = 0.2;
+const BOX_GAP: f32 = 0.6;
+/// The room between a number and its task's box, past the space after the
+/// number, in ems: Obsidian's stands 0.4em apart, a space about 0.25em.
+const BOX_AFTER_NUMBER: f32 = 0.15;
 
 /// The spans one block is made of: a stretch between tables and embeds, one
 /// table, or one embedded note.
@@ -995,8 +1038,15 @@ fn lay_out_range(
     theme: &Theme,
 ) -> Laid {
     let gap = setting.font_px() * LINE_HEIGHT;
-    let mut laid =
-        Laid { pieces: Vec::new(), rules: Vec::new(), bars: Vec::new(), embeds: Vec::new(), width: 0.0, height: 0.0 };
+    let mut laid = Laid {
+        pieces: Vec::new(),
+        boxes: Vec::new(),
+        rules: Vec::new(),
+        bars: Vec::new(),
+        embeds: Vec::new(),
+        width: 0.0,
+        height: 0.0,
+    };
     let blocks = blocks(spans, range, depth);
     let mut placed = false;
     for (i, block) in blocks.iter().enumerate() {
@@ -1011,8 +1061,9 @@ fn lay_out_range(
                 if (after || before) && spans[range.clone()].iter().all(|span| span.text.trim().is_empty()) {
                     continue;
                 }
-                let (pieces, extent) = flow_pieces(font_system, spans, range.clone(), setting, theme, after, before);
+                let (pieces, boxes, extent) = flow_pieces(font_system, spans, range.clone(), setting, theme, after, before);
                 laid.pieces.extend(pieces.into_iter().map(|piece| Piece { y: piece.y + y, ..piece }));
+                laid.boxes.extend(boxes.into_iter().map(|laid| laid.moved(0.0, y)));
                 extent
             }
             Block::Table(range) => lay_out_table(font_system, spans, range.clone(), setting, theme, y, &mut laid),
@@ -1038,6 +1089,7 @@ fn lay_out_range(
                         let shift = |r: &iced::Rectangle| iced::Rectangle { x: r.x + indent, y: r.y + y, ..*r };
                         laid.rules.extend(note.rules.iter().map(shift));
                         laid.bars.extend(note.bars.iter().map(shift));
+                        laid.boxes.extend(note.boxes.iter().map(|laid| laid.moved(indent, y)));
                         laid.pieces.extend(note.pieces.into_iter().map(|piece| Piece {
                             x: piece.x + indent,
                             y: piece.y + y,
@@ -1065,7 +1117,7 @@ fn lay_out_range(
 }
 
 /// A stretch of flowing text, as the pieces it's laid out in — from the
-/// block's top-left — and their extent.
+/// block's top-left — its tasks' boxes, and their extent.
 ///
 /// Text in no list is one buffer, as every card's text used to be. A list
 /// item's text is set in a column of its own, beside its bullet or box, so a
@@ -1080,13 +1132,13 @@ fn flow_pieces(
     theme: &Theme,
     trim_start: bool,
     trim_end: bool,
-) -> (Vec<Piece>, (f32, f32)) {
+) -> (Vec<Piece>, Vec<LaidBox>, (f32, f32)) {
     let rich = flow_text(spans, range, setting, theme, trim_start, trim_end);
     let span = |attrs: &Attrs| &spans[attrs.metadata];
     if !rich.iter().any(|(_, attrs)| span(attrs).list > 0) {
         let buffer = set_flow(font_system, spans, rich, setting.wrap_px, setting, theme, setting.centered);
         let extent = buffer_extent(&buffer);
-        return (vec![Piece { buffer, x: 0.0, y: 0.0, left: 0.0, gutter: false }], extent);
+        return (vec![Piece { buffer, x: 0.0, y: 0.0, left: 0.0, gutter: false }], Vec::new(), extent);
     }
 
     // Where each part starts in the text as a whole, and the text's lines.
@@ -1122,20 +1174,18 @@ fn flow_pieces(
             /// Its bullet or number, the indent before it included, and how
             /// wide that is.
             lead: (f32, Buffer),
-            /// A task's box: how wide its cell is, how far in the box stands,
-            /// and the box.
-            mark: Option<(f32, f32, Buffer)>,
+            /// A task's box, by the span it's drawn for.
+            mark: Option<usize>,
             /// How many digits its number has: none for a bullet.
             digits: usize,
         },
     }
-    // A box stands in a cell as wide as the wider of the two, ticked or
-    // not, centred in it, as a number's digits are in tabular figures. A
-    // face can have the one and not the other — Arial, Georgia and Courier
+    // A task's box is drawn, the text's size, and its text starts a gap
+    // after it, ticked or not. Set as □ and ☑, it was as wide as its glyph:
+    // a face can have the one and not the other — Arial, Georgia and Courier
     // New have □ but not ☑, which falls back to a face five pixels wider —
-    // and set at its own width, a ticked task's text stood right of an open
-    // one's, and moved as it was ticked.
-    let mut cell: Option<f32> = None;
+    // and a ticked task's text stood right of an open one's.
+    let cell = setting.font_px() * (1.0 + BOX_GAP);
     let lines: Vec<(std::ops::Range<usize>, Line)> = lines
         .into_iter()
         .map(|line| {
@@ -1149,19 +1199,10 @@ fn flow_pieces(
                 return (line, Line::Text(depth));
             }
             let body = line.start + marker.iter().map(|(text, _)| text.len()).sum::<usize>();
-            let (lead, mark): (Vec<_>, Vec<_>) = marker.into_iter().partition(|(_, attrs)| span(attrs).task.is_none());
+            let (lead, mark): (Vec<_>, Vec<_>) = marker.into_iter().partition(|(_, attrs)| span(attrs).task_box().is_none());
             let digits = lead.iter().map(|(text, _)| text.chars().filter(char::is_ascii_digit).count()).sum();
             let lead = shape_gutter(font_system, lead, setting, theme);
-            let mark = mark.first().map(|(_, attrs)| attrs.clone()).map(|attrs| {
-                let cell = *cell.get_or_insert_with(|| {
-                    [markdown::OPEN_BOX, markdown::TICKED_BOX]
-                        .map(|text| shape_gutter(font_system, vec![(text, attrs.clone())], setting, theme).0)
-                        .into_iter()
-                        .fold(0.0, f32::max)
-                });
-                let (width, buffer) = shape_gutter(font_system, mark, setting, theme);
-                (cell, ((cell - width) / 2.0).max(0.0), buffer)
-            });
+            let mark = mark.first().map(|(_, attrs)| attrs.metadata);
             (line, Line::Item { depth: depth.max(1), body, lead, mark, digits })
         })
         .collect();
@@ -1222,48 +1263,86 @@ fn flow_pieces(
         list: bool,
         /// Its item's marker, and where each part of it stands.
         gutter: Vec<(f32, Buffer)>,
+        /// Its task's box: where it stands, and the span it's drawn for.
+        mark: Option<(f32, usize)>,
     }
     let mut runs: Vec<Run> = Vec::new();
     // Where the text of the last item at each depth starts; depth 0 is no
     // list.
     let mut hang = vec![0.0f32];
+    // How far a level of nesting is set in: the parser's indent for one.
+    let mut step: Option<f32> = None;
     for (i, (line, kind)) in lines.into_iter().enumerate() {
         match kind {
             Line::Blank => match runs.last_mut() {
                 Some(run) => (run.text.end, run.lines) = (line.end, run.lines + 1),
-                None => runs.push(Run { text: line, lines: 1, x: 0.0, list: false, gutter: Vec::new() }),
+                None => runs.push(Run { text: line, lines: 1, x: 0.0, list: false, gutter: Vec::new(), mark: None }),
             },
             Line::Text(depth) => {
                 let x = hang[depth.min(hang.len() - 1)];
                 hang.truncate(depth + 1);
                 match runs.last_mut() {
                     Some(run) if run.x == x && run.list == (depth > 0) => (run.text.end, run.lines) = (line.end, run.lines + 1),
-                    _ => runs.push(Run { text: line, lines: 1, x, list: depth > 0, gutter: Vec::new() }),
+                    _ => runs.push(Run { text: line, lines: 1, x, list: depth > 0, gutter: Vec::new(), mark: None }),
                 }
             }
             Line::Item { depth, body, lead, mark, digits } => {
                 // A bullet at the list's edge, a number stood in as it's
                 // short of digits; a box after it, in its list's column.
-                let at = list_of[i].map_or(lead.0, |list| column[list]);
-                let x = at + mark.as_ref().map_or(0.0, |(cell, ..)| *cell);
+                let at = list_of[i].map_or(lead.0, |list| column[list] + mark.map_or(0.0, |_| BOX_AFTER_NUMBER * setting.font_px()));
+                let natural = at + mark.map_or(0.0, |_| cell);
+                // A nested item's text at least a level's indent past its
+                // parent's, as Obsidian nests a list in its parent's text:
+                // the parser's indent alone, from the list's edge, left a
+                // bullet under a box's text — a box and its gap are wider
+                // than the indent — and under a "10."'s.
+                let parent = depth.checked_sub(1).and_then(|parent| hang.get(parent).copied()).filter(|_| depth > 1);
+                let x = match parent {
+                    Some(parent) => {
+                        let step = *step.get_or_insert_with(|| shape_gutter(font_system, vec![("    ", base_attrs(theme))], setting, theme).0);
+                        natural.max(parent + step)
+                    }
+                    None => natural,
+                };
+                let shift = x - natural;
                 hang.resize(depth, x);
                 hang.push(x);
-                let mut gutter = vec![(stand_in(i, digits, lead.0), lead.1)];
-                gutter.extend(mark.map(|(_, inset, buffer)| (at + inset, buffer)));
-                runs.push(Run { text: body..line.end, lines: 1, x, list: true, gutter });
+                let gutter = vec![(stand_in(i, digits, lead.0) + shift, lead.1)];
+                runs.push(Run { text: body..line.end, lines: 1, x, list: true, gutter, mark: mark.map(|span| (at + shift, span)) });
             }
         }
     }
 
     let mut pieces = Vec::new();
+    let mut boxes = Vec::new();
     let (mut width, mut height) = (0.0f32, 0.0f32);
     let last = runs.len().saturating_sub(1);
+    // Where a line of body text has its baseline, from its top: a box with
+    // no text beside it stands on that.
+    let mut body_baseline: Option<f32> = None;
     for (i, run) in runs.into_iter().enumerate() {
         let wrap_px = (setting.wrap_px - run.x).max(1.0);
         let buffer = set_flow(font_system, spans, slice(run.text), wrap_px, setting, theme, setting.centered && !run.list);
-        // Each part of its marker on its text's baseline: the box can come
+        // Each part of its marker on its text's baseline: the number can come
         // from another face, and the text's first line can be a size larger.
         let baseline = |buffer: &Buffer| buffer.layout_runs().next().filter(|run| !run.glyphs.is_empty()).map(|run| run.line_y);
+        if let Some((at, which)) = run.mark
+            && let Some(ticked) = spans[which].task_box()
+        {
+            let s = setting.font_px();
+            let on = match baseline(&buffer) {
+                Some(on) => on,
+                None => *body_baseline.get_or_insert_with(|| {
+                    let probe = shape_gutter(font_system, vec![("x", span_attrs(&spans[which], s, theme))], setting, theme).1;
+                    baseline(&probe).unwrap_or(s)
+                }),
+            };
+            let line_top = buffer.layout_runs().next().map_or(0.0, |line| line.line_top);
+            let rect = iced::Rectangle { x: at, y: height + on + BOX_DROP * s - s, width: s, height: s };
+            let task_box = TaskBox { rect, ticked, task: spans[which].task };
+            boxes.push(LaidBox { task_box, span: which, line_top: height + line_top, size: s, left: 0.0 });
+            width = width.max(at + s);
+        }
         for (at, gutter) in run.gutter {
             let Some(own) = baseline(&gutter) else {
                 continue;
@@ -1281,11 +1360,11 @@ fn flow_pieces(
         pieces.push(Piece { buffer, x: run.x, y: height, left: 0.0, gutter: false });
         height += h + blank;
     }
-    (pieces, (width, height))
+    (pieces, boxes, (width, height))
 }
 
-/// Part of a list item's marker — its bullet or number, its box — laid out
-/// on a line of its own, and how wide it is: to just past its last glyph,
+/// Part of a list item's marker — its bullet or number, and the indent
+/// before it — laid out on a line of its own, and how wide it is: to just past its last glyph,
 /// the space after it included, where what follows it started when the two
 /// were set on one line. In tabular figures, a number's digits each as wide
 /// as the next, as Obsidian sets them.
@@ -1594,6 +1673,168 @@ pub fn table_rule_color(theme: &Theme) -> Color {
     Color { a: 0.55, ..theme.text_muted }
 }
 
+// --- A task's box -----------------------------------------------------------
+//
+// Drawn, as Obsidian draws its checkbox — a box the text's size, outlined, or
+// filled in the accent with a tick on it — rather than set as □ and ☑: a face
+// could have the one and not the other, and the two, drawn from two faces,
+// didn't match in size or weight. `flow_pieces` lays it out, and the board
+// draws it from the shapes here ([`task_box_shapes`]) over the card's text —
+// a bitmap's or live — never into a bitmap: a box ticked shows at once, and
+// the bitmap under it is kept till the next fades in over it. Dropped for
+// the change, the card's text was drawn live meanwhile, and iced places and
+// hints a glyph a hair apart from our bitmaps: every tick shifted the text.
+
+/// What a task's box is drawn in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TaskBoxColors {
+    /// An open box's outline.
+    pub border: Color,
+    /// A ticked box.
+    pub fill: Color,
+    /// The tick, on the fill.
+    pub tick: Color,
+    /// An open box's outline under the pointer, toward the text, as
+    /// Obsidian's goes from faint to muted.
+    pub hover: Color,
+    /// The ring that grows round a box under the pointer: a shade over the
+    /// card, as a vault's Primary theme draws its (`--checklist-shadow-hover`).
+    pub ring: Color,
+}
+
+/// A task's box's colours: the stylesheet's (`Theme::checkbox`…), or else,
+/// as Obsidian's own sheet has them, the accent for a ticked box, and for
+/// the tick white or black, whichever stands out on it (its
+/// `--text-on-accent`) — and the muted text for an open box's outline, where
+/// Obsidian's is fainter. The outline and the fill are taken toward the text
+/// until they stand 3:1 off the card, as a control's edge should.
+pub fn task_box_colors(theme: &Theme) -> TaskBoxColors {
+    use thinkboard_core::theme::{ACCENT_CONTRAST, contrast};
+    let rgba = |c: Color| thinkboard_core::color::Rgba { r: c.r, g: c.g, b: c.b, a: 1.0 };
+    let mix = |a: Color, b: Color, t: f32| Color {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: 1.0,
+    };
+    let readable = |base: Color| {
+        (0..=10)
+            .map(|step| mix(base, theme.text, step as f32 / 10.0))
+            .find(|color| contrast(rgba(*color), rgba(theme.card_fill)) >= ACCENT_CONTRAST)
+            .unwrap_or(theme.text)
+    };
+    let fill = readable(theme.checkbox.unwrap_or(theme.accent));
+    let tick = theme.checkbox_tick.unwrap_or_else(|| {
+        let dark = Color::from_rgb(0.08, 0.08, 0.09);
+        if contrast(rgba(Color::WHITE), rgba(fill)) >= contrast(rgba(dark), rgba(fill)) { Color::WHITE } else { dark }
+    });
+    let border = readable(theme.checkbox_border.unwrap_or(theme.text_muted));
+    let dark = thinkboard_core::theme::contrast(rgba(theme.card_fill), rgba(Color::BLACK)) < 5.0;
+    TaskBoxColors {
+        border,
+        fill,
+        tick,
+        hover: mix(border, theme.text, 0.6),
+        ring: Color { a: if dark { 0.3 } else { 0.07 }, ..Color::BLACK },
+    }
+}
+
+/// Which of a box's colours a shape is filled in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoxInk {
+    Border,
+    Fill,
+    Tick,
+}
+
+/// Obsidian's tick — its checkbox's mask, a path in a 12 × 8 box set 65% of
+/// the box wide, 52% of the way across and down the room left — as
+/// fractions of the box, the small curves at its corners cut straight.
+const TICK: [(f32, f32); 11] = {
+    const PATH: [(f32, f32); 11] = [
+        (4.1043, 8.0368),
+        (0.5247, 4.5420),
+        (0.5247, 3.8425),
+        (1.2478, 3.1439),
+        (1.9709, 3.1439),
+        (4.4664, 5.5904),
+        (10.0291, 0.1442),
+        (10.7522, 0.1442),
+        (11.4753, 0.8438),
+        (11.4753, 1.5413),
+        (4.8274, 8.0368),
+    ];
+    // The mask is 65% of the box wide, and its image 12 × 10, the path's
+    // 12 × 8 centred in it: one unit of the path is 0.65 / 12 of the box.
+    const UNIT: f32 = 0.65 / 12.0;
+    const LEFT: f32 = (1.0 - 0.65) * 0.52;
+    const TOP: f32 = (1.0 - 0.65 * 10.0 / 12.0) * 0.52 + UNIT;
+    let mut tick = [(0.0, 0.0); 11];
+    let mut i = 0;
+    while i < PATH.len() {
+        tick[i] = (LEFT + PATH[i].0 * UNIT, TOP + PATH[i].1 * UNIT);
+        i += 1;
+    }
+    tick
+};
+
+/// One of the shapes a task's box is drawn as: which of its colours, and
+/// the outlines it fills, each a ring of points.
+pub type BoxShape = (BoxInk, Vec<Vec<(f32, f32)>>);
+
+/// A task's box as shapes to fill, in order, in the units of `rect` — a
+/// screen's points, or a bitmap's pixels: each a set of outlines filled by
+/// the even-odd rule, so an open box's outline is a ring. `scale` is how
+/// many of those units a world unit is, which `radius` is given in and an
+/// outline is a unit wide in, as Obsidian's is a pixel; `px` is the
+/// thinnest an outline is drawn, or a box zoomed out loses it.
+pub fn task_box_shapes(rect: iced::Rectangle, ticked: bool, radius: f32, scale: f32, px: f32) -> Vec<BoxShape> {
+    let (x, y, side) = (rect.x, rect.y, rect.width);
+    let radius = (radius * scale).clamp(0.0, side / 2.0);
+    let outer = rounded_square(x, y, side, radius);
+    if ticked {
+        let tick = TICK.iter().map(|(u, v)| (x + u * side, y + v * side)).collect();
+        return vec![(BoxInk::Fill, vec![outer]), (BoxInk::Tick, vec![tick])];
+    }
+    let line = scale.max(px).min(side / 2.0);
+    let inner = rounded_square(x + line, y + line, side - 2.0 * line, (radius - line).max(0.0));
+    vec![(BoxInk::Border, vec![outer, inner])]
+}
+
+/// The ring round a task's box under the pointer, `spread` out from it, as
+/// a shadow spreads round a box — its corners rounded by as much more. In
+/// the units of `rect`, as [`task_box_shapes`]'s.
+pub fn task_box_ring(rect: iced::Rectangle, radius: f32, scale: f32, spread: f32) -> Vec<Vec<(f32, f32)>> {
+    let radius = (radius * scale).clamp(0.0, rect.width / 2.0);
+    let outer = rounded_square(rect.x - spread, rect.y - spread, rect.width + 2.0 * spread, radius + spread);
+    vec![outer, rounded_square(rect.x, rect.y, rect.width, radius)]
+}
+
+/// The outline of a square with rounded corners, clockwise from its top
+/// edge.
+fn rounded_square(x: f32, y: f32, side: f32, radius: f32) -> Vec<(f32, f32)> {
+    if radius <= 0.0 {
+        return vec![(x, y), (x + side, y), (x + side, y + side), (x, y + side)];
+    }
+    // A segment for every pixel and a half of the arc, or so: smooth at any
+    // size it's drawn, and four points a corner for a box a few pixels wide.
+    let steps = ((radius * std::f32::consts::FRAC_PI_2 / 1.5).ceil() as usize).clamp(2, 12);
+    let corners = [
+        (x + side - radius, y + radius, -std::f32::consts::FRAC_PI_2),
+        (x + side - radius, y + side - radius, 0.0),
+        (x + radius, y + side - radius, std::f32::consts::FRAC_PI_2),
+        (x + radius, y + radius, std::f32::consts::PI),
+    ];
+    let mut outline = Vec::with_capacity(corners.len() * (steps + 1));
+    for (cx, cy, from) in corners {
+        for step in 0..=steps {
+            let angle = from + std::f32::consts::FRAC_PI_2 * step as f32 / steps as f32;
+            outline.push((cx + radius * angle.cos(), cy + radius * angle.sin()));
+        }
+    }
+    outline
+}
+
 /// A positioned, styled run of Markdown text for the live (non-rasterized)
 /// render path. Coordinates and `size` are in *logical* (unzoomed) px relative
 /// to the card's top-left; the caller scales them by the current zoom. Laying
@@ -1622,6 +1863,9 @@ pub struct TextRun {
     /// Part of a list item's marker — its bullet, number or box — which
     /// isn't written so in the source (`markdown::Span::marker`).
     pub marker: bool,
+    /// A task's box: drawn as a shape where the run stands
+    /// ([`task_box_shapes`]), not as its text, and the run its click target.
+    pub task_box: bool,
     /// Inside a blockquote: its line gets a bar.
     pub quote: bool,
     /// The left edge of the block it's set in (logical px, like `x`): a
@@ -1666,6 +1910,7 @@ fn bucket(value: f32) -> i32 {
 #[derive(Default)]
 struct Layout {
     runs: Vec<TextRun>,
+    boxes: Vec<TaskBox>,
     rules: Vec<iced::Rectangle>,
     bars: Vec<iced::Rectangle>,
     embeds: Vec<(u16, iced::Rectangle)>,
@@ -1747,6 +1992,22 @@ pub fn with_markdown_rules<'a, R>(
     f: impl FnOnce(&[iced::Rectangle], &[iced::Rectangle]) -> R,
 ) -> R {
     with_layout(text.into(), width, height, wrap_width, font_size, theme, center, |layout| f(&layout.rules, &layout.bars))
+}
+
+/// The boxes of the tasks in `text`, laid out as [`with_markdown_layout`]
+/// lays out its runs — from the same cached layout.
+#[allow(clippy::too_many_arguments)]
+pub fn with_markdown_boxes<'a, R>(
+    text: impl Into<CardText<'a>>,
+    width: f32,
+    height: f32,
+    wrap_width: f32,
+    font_size: f32,
+    theme: Theme,
+    center: bool,
+    f: impl FnOnce(&[TaskBox]) -> R,
+) -> R {
+    with_layout(text.into(), width, height, wrap_width, font_size, theme, center, |layout| f(&layout.boxes))
 }
 
 /// The card's own embeds that are drawn, each by its number
@@ -1867,6 +2128,7 @@ fn shape_markdown_logical(
                             }),
                             task: span.and_then(|s| s.task),
                             marker: span.is_some_and(|s| s.marker),
+                            task_box: false,
                             quote: span.is_some_and(|s| s.quote),
                             left: offset_x + piece.left,
                             embed: span.map_or(0, |s| s.embed),
@@ -1877,8 +2139,32 @@ fn shape_markdown_logical(
             }
         }
         let place = |rule: &iced::Rectangle| iced::Rectangle { x: offset_x + rule.x, y: offset_y + rule.y, ..*rule };
+        // A box's run, which a click on it is taken by: the line's height,
+        // the box's width.
+        for laid in &laid.boxes {
+            let span = &spans[laid.span];
+            runs.push(TextRun {
+                text: span.text.clone(),
+                x: offset_x + laid.task_box.rect.x,
+                y: offset_y + laid.line_top,
+                width: laid.task_box.rect.width,
+                size: laid.size,
+                color: theme.text,
+                bold: false,
+                italic: false,
+                mono: false,
+                link: None,
+                task: span.task,
+                marker: true,
+                task_box: true,
+                quote: span.quote,
+                left: offset_x + laid.left,
+                embed: span.embed,
+            });
+        }
         Layout {
             runs,
+            boxes: laid.boxes.iter().map(|laid| TaskBox { rect: place(&laid.task_box.rect), ..laid.task_box }).collect(),
             rules: laid.rules.iter().map(place).collect(),
             bars: laid.bars.iter().map(place).collect(),
             embeds: laid.embeds.iter().map(|(which, block)| (*which, place(block))).collect(),
@@ -2301,9 +2587,10 @@ mod measure_tests {
         // Broken by a newline, likewise, a line below.
         assert!(near(at("and the spare").x, at("Pack").x), "after a newline");
         assert!(near(at("and the spare").y - at("Pack").y, 17.0 * LINE_HEIGHT), "the next line, no gap");
-        // A nested item keeps its indent, and hangs under its own text.
+        // A nested item is set in past its parent's text, and hangs under
+        // its own.
         let bullets: Vec<&TextRun> = runs.iter().filter(|run| run.text.trim_start().starts_with('\u{2022}')).collect();
-        assert!(near(bullets[0].x, edge) && bullets[0].text.starts_with("    "), "{:?}", bullets[0]);
+        assert!(bullets[0].x > edge && bullets[0].text.starts_with("    "), "{:?}", bullets[0]);
         assert!(at("Ask Ana").x > at("Pack").x + 5.0, "set in further than its parent");
         // Back at the top level, the edge; a bullet's text beside a bullet,
         // which is narrower than a box.
@@ -2355,6 +2642,45 @@ mod measure_tests {
         // iced reads a run's own features from its family's name, after a NUL.
         assert_eq!(tabular_family("Inter"), "Inter\0tnum");
         assert!(std::ptr::eq(tabular_family("Inter"), tabular_family("Inter")), "looked up, not built again");
+    }
+
+    #[test]
+    fn a_tasks_box_is_drawn_the_texts_size_on_its_line() {
+        // Square, as tall as the text is set, inside its line, and its text
+        // a gap after it — ticked or not; its run, where it stands, is what
+        // a click ticks it by, and isn't drawn as text.
+        warm_up();
+        let theme = Theme::default();
+        let text = "- [ ] Pack the bag\n- [x] Book the flat";
+        let wrap = card_text_wrap(260.0);
+        let (runs, boxes) = with_layout(text.into(), 260.0, 300.0, wrap, 17.0, theme, false, |layout| (layout.runs.clone(), layout.boxes.clone()));
+        let at = |text: &str| runs.iter().find(|run| run.text.starts_with(text)).unwrap_or_else(|| panic!("no run {text:?}"));
+        assert_eq!(boxes.iter().map(|b| b.ticked).collect::<Vec<_>>(), [false, true]);
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+        for (task_box, words) in boxes.iter().zip([at("Pack"), at("Book")]) {
+            let rect = task_box.rect;
+            assert!(near(rect.width, 17.0) && near(rect.height, 17.0), "{rect:?}");
+            assert!(rect.y >= words.y && rect.y + rect.height <= words.y + 17.0 * LINE_HEIGHT, "on its line: {rect:?} {words:?}");
+            assert!(near(words.x, rect.x + 17.0 * (1.0 + BOX_GAP)), "its text a gap after it");
+        }
+        let targets: Vec<&TextRun> = runs.iter().filter(|run| run.task_box).collect();
+        assert_eq!(targets.iter().map(|run| run.task).collect::<Vec<_>>(), [Some(0), Some(1)]);
+        assert!(targets.iter().zip(&boxes).all(|(run, b)| near(run.x, b.rect.x) && near(run.width, b.rect.width) && run.marker));
+    }
+
+    #[test]
+    fn a_nested_items_text_stands_an_indent_past_its_parents() {
+        // Whatever its parent's marker: a bullet, a box, or a number past 9,
+        // each wider than the one before. From the list's edge, the parser's
+        // indent left a bullet under a box's text.
+        warm_up();
+        let theme = Theme::default();
+        let text = "- Ferry\n    - Belém\n\nThen\n\n- [ ] Tram\n    - Graça\n\nAnd\n\n9. Fado\n10. Rua\n    - Alfama";
+        let wrap = card_text_wrap(300.0);
+        let runs = with_layout(text.into(), 300.0, 500.0, wrap, 17.0, theme, false, |layout| layout.runs.clone());
+        let at = |text: &str| runs.iter().find(|run| run.text.starts_with(text)).unwrap_or_else(|| panic!("no run {text:?}")).x;
+        let steps = [at("Belém") - at("Ferry"), at("Graça") - at("Tram"), at("Alfama") - at("Rua")];
+        assert!(steps.iter().all(|step| (step - steps[0]).abs() < 0.5 && *step > 5.0), "{steps:?}");
     }
 
     #[test]
@@ -2686,6 +3012,7 @@ mod measure_tests {
             link: None,
             task: None,
             marker: false,
+            task_box: false,
             quote: false,
             left: 0.0,
             embed: 0,

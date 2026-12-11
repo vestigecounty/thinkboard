@@ -227,13 +227,12 @@ The grid's rules are drawn like the quote bars: before the clip, by arithmetic.
 newline — start under its text, not back under its bullet or box, as
 Obsidian sets them; a buffer has no hanging indent, so an item's text is laid
 out in a buffer of its own, a column narrower, beside its bullet in another
-(`text_raster::flow_pieces`), the bullet on its text's baseline. A task's
-box stands centred in a cell as wide as the wider of □ and ☑, so ticking
-one doesn't move its text: Arial has □ and not ☑, which falls back to a
-face five pixels wider, and CI's Linux and Windows faces differ too. The parser
+(`text_raster::flow_pieces`), the bullet on its text's baseline. The parser
 says which spans are in an item, how deep, and which are its bullet
-(`Span::list`, `Span::marker`); a nested item keeps the indent the parser
-gives it. A blank line a buffer ends on is counted back in, since cosmic-text
+(`Span::list`, `Span::marker`); a nested item's text stands at least the
+parser's indent past its parent's, as Obsidian nests a list in its parent's
+text — from the list's edge, the indent alone left a bullet under a box's
+text, and under a "10."'s. A blank line a buffer ends on is counted back in, since cosmic-text
 makes no line of a last newline. Text with no list in it is one buffer, as
 before. A line typed straight after an item, with no blank line, is part of
 it in Markdown, and hangs under it too. Room between items is the source's
@@ -254,7 +253,32 @@ Obsidian's editor asks for them and a browser sets a list's markers, so
 digits, and right-justified one and all, by width, it stood in from the 2
 under it. A list runs on at its depth until text
 shallower than its items, or a bullet beside them. A numbered task keeps its
-number, its box after it, a piece of its own in the list's column. A drawn bullet, number or box isn't the
+number, its box after it, a piece of its own in the list's column.
+
+**A task's box is drawn, not set** (`text_raster::task_box_shapes`), as
+Obsidian draws its checkbox: a rounded square the text's size, a fifth of
+it below the baseline, its text 0.6em after it; outlined when open, and
+ticked, filled in the accent with Obsidian's own tick on it. Set as □ and ☑,
+a face could have the one and not the other — Arial, Georgia, Courier New,
+CI's Linux and Windows faces — and the two came from two faces, of two sizes
+and widths. Its colours are a stylesheet's `--checkbox-*`, or the roles
+Obsidian's own sheet sets them from (`--text-faint`, `--text-on-accent`),
+or ours, taken toward the text until they read 3:1 on the card
+(`task_box_colors`); its corners `--checkbox-radius` or `--radius-s`. It's
+never in a bitmap: the board fills it over the card's text, bitmap or live,
+before the clip and cut to the card outline by outline (`clip_polygon`). So
+a tick shows at once, and the card keeps its bitmap till a fresh one fades
+in over it (`Rasters::outdate`; across an undo, `markdown::only_ticks_apart`).
+Dropped, the card's text was drawn live meanwhile, and iced places and hints
+a glyph a hair apart from our bitmaps: every tick shifted the text and back.
+Its run stays, undrawn (`TextRun::task_box`), as what a click ticks it by. An
+embedded note's box is a box too (`Span::task_box`), though it doesn't tick.
+Under the pointer, a box rings, as a vault's Primary theme rings one: a shade
+grown three units out over 0.15 s, eased, and back as the pointer leaves, an
+open box's outline brightening with it (`Board::draw_box_hover`) — in the
+uncached overlay, with frames asked for only while a ring moves.
+
+A drawn bullet, number or box isn't the
 source's, so tracing a click back to the source skips it
 (`TextRun::marker`): a drawn "2." looked for there turned up further down and
 took the words after it with it.
@@ -270,7 +294,8 @@ above every mesh.
 
 So anything filled for a card is drawn on the parent frame *before* the clip,
 clipped by arithmetic rather than by `with_clip` — which is what the node
-scrollbar thumb and `Board::draw_search_hits` both do. The failure is silent and
+scrollbar thumb and `Board::draw_search_hits` both do, and a task's box,
+whose outlines are cut to the card (`clip_polygon`). The failure is silent and
 looks like a colour bug: the search highlight's black ink drew on bare card for
 four rounds while its yellow fill went straight under the card.
 

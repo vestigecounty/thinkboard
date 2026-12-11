@@ -752,9 +752,11 @@ impl App {
 
     /// A task's box clicked on the board, the editor closed: its `[ ]` ticked,
     /// or its `[x]` cleared, in the card's own text — one undo step, saved as
-    /// any edit is. Only the marker changes, so the card keeps its size, and
-    /// is drawn again for the box and the shade of the item's text. It was a
-    /// click on a card, which puts the find bar away.
+    /// any edit is. Only the marker changes, so the card keeps its size and
+    /// its layout: the box, drawn over the card, shows ticked at once, and
+    /// its bitmap stays till the next, with the item's text in its new
+    /// shade, fades in over it (`Rasters::outdate`). It was a click on a
+    /// card, which puts the find bar away.
     pub(super) fn toggle_task(&mut self, index: usize, task: u16) -> Task<Message> {
         let toggled = self
             .nodes
@@ -767,7 +769,7 @@ impl App {
         self.push_undo();
         self.nodes[index].text = Some(toggled);
         self.mark_dirty();
-        self.invalidate_snapshot(index);
+        self.rasters.outdate(index);
         self.cache.clear();
         Task::batch([self.close_search(false), self.refresh_snapshots()])
     }

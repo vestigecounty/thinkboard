@@ -410,6 +410,7 @@ impl canvas::Program<Message> for Board<'_> {
             // Keep frames coming while the snap animation is mid-flight,
             // even with the mouse holding still.
             Event::Window(iced::window::Event::RedrawRequested(_)) => {
+                let now = Instant::now();
                 // ⌘ held by itself, waiting on the switcher's time; an
                 // answer's cost, held until it's due to fade, and fading.
                 let wait = state
@@ -419,18 +420,20 @@ impl canvas::Program<Message> for Board<'_> {
                     .chain(self.spent_redraw())
                     .min()
                     .map(canvas::Action::request_redraw_at);
-                let Some(snap) = state.snap else {
-                    return wait;
-                };
-                let now = Instant::now();
-                if snap.settled(now) {
-                    if snap.direction < 0.0 {
-                        state.snap = None;
+                // A task's box's ring growing or shrinking.
+                let secs = self.config.anim_secs(BOX_RING_GROW);
+                let ringing = state.box_hover.iter().chain(&state.box_left).any(|hover| hover.moving(now, secs));
+                let action = match state.snap {
+                    Some(snap) if !snap.settled(now) => Some(canvas::Action::request_redraw()),
+                    Some(snap) => {
+                        if snap.direction < 0.0 {
+                            state.snap = None;
+                        }
+                        wait
                     }
-                    wait
-                } else {
-                    Some(canvas::Action::request_redraw())
-                }
+                    None => wait,
+                };
+                if ringing { Some(canvas::Action::request_redraw()) } else { action }
             }
             _ => None,
         }
@@ -614,6 +617,13 @@ impl Stacked<Message> for Board<'_> {
             // Lift the selected node(s) above the cached scene so the node
             // being moved layers over any node it overlaps (its card included).
             self.draw_nodes(&mut overlay, NodePass::SelectedOnly);
+
+            // The ring round the task's box under the pointer, and round the
+            // one it left, which shrinks away.
+            let now = Instant::now();
+            for hover in state.box_left.iter().chain(&state.box_hover) {
+                self.draw_box_hover(&mut overlay, hover, now);
+            }
 
             self.draw_search_focus(&mut overlay);
 

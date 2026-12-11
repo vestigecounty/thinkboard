@@ -20,8 +20,9 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, LinkType, Op
 pub(crate) const EXTENSIONS: Options =
     Options::ENABLE_TASKLISTS.union(Options::ENABLE_TABLES).union(Options::ENABLE_WIKILINKS);
 
-/// A task's box, open and ticked, as drawn: the space after it is the gap
-/// before its text.
+/// A task's box, open and ticked, as written into the spans: the space
+/// after it is the gap before its text where it's set as text, as on iOS.
+/// The desktop draws a box where one stands (`Span::task_box`).
 pub const OPEN_BOX: &str = "\u{25A1} ";
 pub const TICKED_BOX: &str = "\u{2611} ";
 
@@ -77,6 +78,20 @@ pub struct Span {
     /// it: what the item's first line starts with, which its text is set
     /// beside.
     pub marker: bool,
+}
+
+impl Span {
+    /// Whether this span is a task's box, and if so whether it's ticked. An
+    /// embedded note's box is one too, though its `task` is `None`: it's
+    /// drawn, and doesn't tick from the card.
+    pub fn task_box(&self) -> Option<bool> {
+        match self.text.as_str() {
+            _ if !self.marker => None,
+            OPEN_BOX => Some(false),
+            TICKED_BOX => Some(true),
+            _ => None,
+        }
+    }
 }
 
 /// Where a span sits in a table. Cells come in reading order — the header row,
@@ -434,6 +449,8 @@ fn document(source: &str, embeds: &Embeds, open: &mut Vec<String>) -> Vec<Span> 
                     // □ and ☑ rather than the ☐ that pairs with ☑ by name:
                     // the system UI face has □ and ☑ at one size, and no ☐ —
                     // which fell back to Menlo, a size smaller and lighter.
+                    // The desktop draws a box in their place
+                    // (`Span::task_box`); they're what iOS sets.
                     let text = (if checked { TICKED_BOX } else { OPEN_BOX }).to_owned();
                     out.push(Span { text, muted: checked, task: Some(tasks), ..marker });
                 }
@@ -550,6 +567,22 @@ fn wiki_label(target: &str) -> String {
         (note, Some(section)) => format!("{note} > {section}"),
         (note, None) => note.to_owned(),
     }
+}
+
+/// Whether `a` and `b` differ only in which tasks are ticked: an `[ ]` for
+/// an `[x]` or `[X]`, or back, and nothing else. Laid out, the two are the
+/// same but for a box and a shade, which is how a card's bitmap is kept
+/// across an undo of a tick. Read from the bytes, not the parser, so a `[ ]`
+/// in code counts too: it errs toward keeping a bitmap a moment longer.
+pub fn only_ticks_apart(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a == b || a.len() != b.len() {
+        return false;
+    }
+    let mark = |c: u8| matches!(c, b' ' | b'x' | b'X');
+    (0..a.len()).filter(|&i| a[i] != b[i]).all(|i| {
+        i > 0 && i + 1 < a.len() && a[i - 1] == b'[' && a[i + 1] == b']' && mark(a[i]) && mark(b[i])
+    })
 }
 
 /// `source` with its `n`th task — counting from 0, as [`Span::task`] does —
@@ -940,6 +973,16 @@ mod tests {
     }
 
     #[test]
+    fn two_texts_only_ticks_apart_differ_in_their_boxes_alone() {
+        assert!(only_ticks_apart("- [ ] pack\n- [x] go", "- [x] pack\n- [ ] go"));
+        assert!(only_ticks_apart("- [X] pack", "- [ ] pack"));
+        assert!(!only_ticks_apart("- [ ] pack", "- [ ] pack"), "the same text isn't a tick");
+        assert!(!only_ticks_apart("- [ ] pack", "- [ ] pick"));
+        assert!(!only_ticks_apart("- [ ] pack", "- [x] pick"), "a tick and a word");
+        assert!(!only_ticks_apart("- ( ) pack", "- (x) pack"), "not a box");
+    }
+
+    #[test]
     fn toggling_a_task_flips_its_marker_and_nothing_else() {
         let source = "Trip\n\n- [ ] pack\n    - [x] passport\n- [X] book";
         assert_eq!(toggle_task(source, 0).unwrap(), "Trip\n\n- [x] pack\n    - [x] passport\n- [X] book");
@@ -1088,6 +1131,8 @@ mod tests {
         assert!(inside.iter().any(|s| s.quote && s.text.contains("said so")));
         assert!(inside.iter().all(|s| s.task.is_none()));
         assert_eq!(spans.iter().filter_map(|s| s.task).collect::<Vec<_>>(), [0]);
+        // Its box is a box all the same, to be drawn.
+        assert_eq!(inside.iter().filter_map(|s| s.task_box()).collect::<Vec<_>>(), [false]);
         // Its table and the card's are two tables.
         let table_of = |text: &str| spans.iter().find(|s| s.text == text).and_then(|s| s.cell).map(|c| c.table);
         assert_eq!((table_of("1"), table_of("y")), (Some(0), Some(1)));

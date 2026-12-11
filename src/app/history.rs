@@ -169,18 +169,34 @@ impl App {
         self.notes = self.load_notes(&self.nodes);
         self.want_embeds();
         // Re-key the carried bitmaps onto the restored nodes, keeping one only
-        // where the node's text and size still match what it depicts.
+        // where the node's text and size still match what it depicts — or
+        // where the text is a task ticked or cleared apart, laid out alike:
+        // kept till a fresh one fades in over it, as a tick on the board is
+        // (`Rasters::outdate`), or the card's text was drawn live meanwhile
+        // and shifted a hair.
+        let mut ticked = Vec::new();
         self.rasters.text = self
             .nodes
             .iter()
             .enumerate()
             .filter_map(|(index, node)| {
                 let (snapshot, text, width, height) = carried.get(&node.id)?;
-                text_bitmap_reusable(text, (*width, *height), &node.text, (node.width, node.height))
-                    .then(|| (index, snapshot.clone()))
+                let size = (node.width, node.height);
+                if text_bitmap_reusable(text, (*width, *height), &node.text, size) {
+                    return Some((index, snapshot.clone()));
+                }
+                let ticks = text_bitmap_reusable(&None, (*width, *height), &None, size)
+                    && text.as_deref().zip(node.text.as_deref()).is_some_and(|(a, b)| thinkboard_core::markdown::only_ticks_apart(a, b));
+                ticks.then(|| {
+                    ticked.push(index);
+                    (index, snapshot.clone())
+                })
             })
             .collect();
         self.rasters.staging.clear();
+        for index in ticked {
+            self.rasters.outdate(index);
+        }
         self.spawning.clear();
         self.pending_edit = None;
         self.fresh_node = None;

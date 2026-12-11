@@ -234,6 +234,47 @@ fn a_tasks_box_toggles_in_the_cards_text_as_one_undo_step() {
 }
 
 #[test]
+fn a_ticked_cards_bitmap_stays_till_the_next_fades_in_over_it() {
+    // Dropped, the card was drawn live till a fresh one was made, and iced
+    // sets a glyph a hair apart from a bitmap: the text shifted and back on
+    // every tick. The box itself is drawn over the card, ticked at once.
+    let text = "- [ ] ryokan\n- [ ] rail passes";
+    let mut app = app_with(vec![text_node("a", text)], vec![]);
+    let (width, height) = (app.nodes[0].width, app.nodes[0].height);
+    let bitmap = text_raster::snapshot_markdown(
+        text,
+        width,
+        height,
+        text_raster::card_text_wrap(width),
+        FONT_SIZE,
+        app.theme,
+        app.config.center_card_text,
+        app.camera.zoom,
+    );
+    app.rasters.text.insert(0, bitmap.expect("a bitmap"));
+
+    let made = finish(app.update(Message::ToggleTask { index: 0, task: 0 }));
+    assert!(app.rasters.text.contains_key(&0), "kept on screen, though it's of the text before");
+    for message in made {
+        send(&mut app, message);
+    }
+    let ticked = app.nodes[0].text.clone().unwrap_or_default();
+    let fresh = app.rasters.staging.get(&0).expect("a fresh one, fading in over it");
+    assert!(fresh.snapshot.depicts(text_raster::CardText::new(&ticked, &app.embeds.notes), width, height));
+
+    // Undone, likewise.
+    app.rasters.staging.clear();
+    let made = finish(app.update(Message::Undo));
+    assert_eq!(app.nodes[0].text.as_deref(), Some(text));
+    assert!(app.rasters.text.contains_key(&0), "kept on screen through the undo");
+    for message in made {
+        send(&mut app, message);
+    }
+    let fresh = app.rasters.staging.get(&0).expect("a fresh one for the undone tick");
+    assert!(fresh.snapshot.depicts(text_raster::CardText::new(text, &app.embeds.notes), width, height));
+}
+
+#[test]
 fn deleting_a_link_from_its_menu_labels_nothing_else() {
     // The draft names its link by id: deleted, the next link slides into its
     // index, and must not inherit the half-typed label.

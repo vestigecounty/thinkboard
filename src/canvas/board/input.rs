@@ -208,6 +208,10 @@ pub struct Interaction {
     pub(super) command_held: Option<Instant>,
     /// The scroll under way, which stays with what it started on.
     pub(super) scroll: Option<ScrollLatch>,
+    /// The task's box under the pointer, and the one it last left, each
+    /// ringed as it's hovered (`Board::draw_box_hover`).
+    pub(super) box_hover: Option<BoxHover>,
+    pub(super) box_left: Option<BoxHover>,
 }
 
 /// A scroll under way: a wheel's notches or a trackpad's swipe, with its
@@ -845,9 +849,10 @@ impl Board<'_> {
         state: &mut Interaction,
         position: Option<Point>,
     ) -> Option<canvas::Action<Message>> {
-        // Off the board, no marker is under it any more.
+        // Off the board, no marker or task's box is under it any more.
         let Some(position) = position else {
-            return state.marker.take().map(|_| canvas::Action::request_redraw());
+            let left = self.hover_box(state, None);
+            return (state.marker.take().is_some() || left).then(canvas::Action::request_redraw);
         };
         // A rubber-band drag updates the selection live from the nodes
         // its rectangle covers (unioned with the additive base).
@@ -980,6 +985,13 @@ impl Board<'_> {
                 Some(canvas::Action::request_redraw().and_capture())
             }
             Kind::Idle => {
+                // A task's box rings while it's hovered.
+                let over = if self.show_clusters() {
+                    None
+                } else {
+                    self.hit_test(self.camera.to_world(position)).and_then(|index| self.task_at(index, position).map(|task| (index, task)))
+                };
+                let ringed = self.hover_box(state, over);
                 // A marker's name shows while it's hovered: board
                 // state, drawn only by this board.
                 let marker = self.marker_at(position, state.marker).map(|(group, _)| group);
@@ -1011,13 +1023,31 @@ impl Board<'_> {
                     Some(canvas::Action::publish(Message::HoverGhost(over_ghost)))
                 } else if edge != self.hovered_edge {
                     Some(canvas::Action::publish(Message::HoverEdge(edge)))
-                } else if node_changed {
+                } else if node_changed || ringed {
                     Some(canvas::Action::request_redraw())
                 } else {
                     None
                 }
             }
         }
+    }
+
+    /// Moves the ring from the task's box the pointer left to the one it's
+    /// over (`over`, a card's and its task's), if that changed: whether it
+    /// did. Each starts from as far as it had got, so one turned round
+    /// mid-way doesn't jump.
+    fn hover_box(&self, state: &mut Interaction, over: Option<(usize, u16)>) -> bool {
+        let at = |hover: &BoxHover| (hover.index, hover.task);
+        if state.box_hover.as_ref().map(at) == over {
+            return false;
+        }
+        let now = Instant::now();
+        let secs = self.config.anim_secs(BOX_RING_GROW);
+        let from = state.box_left.filter(|left| Some(at(left)) == over).map_or(0.0, |left| left.progress(now, secs));
+        let left = state.box_hover.take().map(|hover| BoxHover { since: now, from: hover.progress(now, secs), leaving: true, ..hover });
+        state.box_left = left.or(state.box_left.filter(|left| Some(at(left)) != over));
+        state.box_hover = over.map(|(index, task)| BoxHover { index, task, since: now, from, leaving: false });
+        true
     }
 
     /// A wheel or a trackpad: a mouse wheel zooms toward the cursor; a trackpad

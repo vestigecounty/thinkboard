@@ -23,7 +23,7 @@
 //! it, and a bitmap made partway through the answer was drawn stretched over
 //! the wider card, its lines still wrapped at the old width.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use iced::Task;
@@ -72,6 +72,9 @@ pub(super) struct Rasters {
     pub(super) staging: HashMap<usize, StagedSnapshot>,
     /// A background rasterization is in flight; acts as a debounce.
     pending: bool,
+    /// Cards whose bitmap is kept on screen, though its text has changed,
+    /// till a fresh one fades in over it ([`Rasters::outdate`]).
+    outdated: HashSet<usize>,
 }
 
 impl Rasters {
@@ -79,6 +82,7 @@ impl Rasters {
     /// and no batch waiting, since any still being made is for that board.
     pub(super) fn take(&mut self) -> HashMap<usize, text_raster::Snapshot> {
         self.staging.clear();
+        self.outdated.clear();
         self.pending = false;
         std::mem::take(&mut self.text)
     }
@@ -103,6 +107,7 @@ impl Rasters {
     pub(super) fn clear(&mut self) {
         self.text.clear();
         self.staging.clear();
+        self.outdated.clear();
     }
 
     /// Whether any bitmap is mid warm-up or cross-fade (so frames must keep
@@ -119,6 +124,19 @@ impl Rasters {
     pub(super) fn invalidate(&mut self, index: usize) {
         self.text.remove(&index);
         self.staging.remove(&index);
+    }
+
+    /// Keeps one node's bitmap on screen, though its text has changed, and
+    /// has a fresh one made to fade in over it — for a change that moves
+    /// nothing, a task ticked: dropped, the card was drawn live till then,
+    /// and iced places and hints a glyph a hair apart from a bitmap, so the
+    /// text shifted and back on every tick. One fading in already is of the
+    /// text before, and goes.
+    pub(super) fn outdate(&mut self, index: usize) {
+        self.staging.remove(&index);
+        if self.text.contains_key(&index) {
+            self.outdated.insert(index);
+        }
     }
 }
 
@@ -425,19 +443,25 @@ impl App {
                     && !self.is_search_match(*index)
                     && !self.rasters.staging.contains_key(index)
                     && self.node_visible(node)
-                    && !self.rasters.text.get(index).is_some_and(|snapshot| {
-                        (0.7..=2.0).contains(&(zoom / snapshot.zoom))
-                            || (snapshot.scale
-                                - text_raster::scale_for(zoom, node.width, node.height))
-                            .abs()
-                                < 0.001
-                    })
+                    && (self.rasters.outdated.contains(index)
+                        || !self.rasters.text.get(index).is_some_and(|snapshot| {
+                            (0.7..=2.0).contains(&(zoom / snapshot.zoom))
+                                || (snapshot.scale
+                                    - text_raster::scale_for(zoom, node.width, node.height))
+                                .abs()
+                                    < 0.001
+                        }))
             })
             .map(|(index, node)| (index, bitmap_text(node).to_owned(), node.width, node.height))
             .collect();
 
         if jobs.is_empty() {
             return Task::none();
+        }
+        // Being made afresh; turned away as it lands, if the text has moved on
+        // again, it's outdated again by whatever moved it.
+        for (index, ..) in &jobs {
+            self.rasters.outdated.remove(index);
         }
 
         self.rasters.pending = true;

@@ -229,6 +229,27 @@ mod tests {
     }
 
     #[test]
+    fn a_tasks_box_reads_in_every_built_in_theme() {
+        // Its outline and its fill against the card, as a control's edge
+        // should; the tick against the fill, as text.
+        use thinkboard_core::theme::{ACCENT_CONTRAST, BODY_CONTRAST, contrast};
+        let rgba = |c: iced::Color| thinkboard_core::color::Rgba { r: c.r, g: c.g, b: c.b, a: 1.0 };
+        let mut themes = vec![("default".to_owned(), crate::theme::Theme::default())];
+        for (name, json) in BUILT_IN {
+            let mut theme = crate::theme::Theme::default();
+            theme.apply_resolved(&ThemeFile::parse(json).unwrap().resolve());
+            themes.push(((*name).to_owned(), theme));
+        }
+        for (name, theme) in themes {
+            let colors = crate::text_raster::task_box_colors(&theme);
+            let card = rgba(theme.card_fill);
+            assert!(contrast(rgba(colors.border), card) >= ACCENT_CONTRAST, "{name}: the outline");
+            assert!(contrast(rgba(colors.fill), card) >= ACCENT_CONTRAST, "{name}: the fill");
+            assert!(contrast(rgba(colors.tick), rgba(colors.fill)) >= BODY_CONTRAST, "{name}: the tick");
+        }
+    }
+
+    #[test]
     fn the_list_is_stable_and_has_no_duplicates() {
         let names: Vec<String> = all().into_iter().map(|t| t.name).collect();
         let mut sorted = names.clone();

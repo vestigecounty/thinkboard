@@ -59,6 +59,19 @@ pub struct Theme {
     /// semantic-zoom cluster — rounded more generously so they read as
     /// containers rather than as oversized cards.
     pub frame_radius: f32,
+
+    // --- A task's box, as an Obsidian stylesheet styles its checkbox. `None`
+    // is the app's own, worked out from the roles above
+    // (`text_raster::task_box_colors`).
+    /// A ticked box's fill (`--checkbox-color`).
+    pub checkbox: Option<Color>,
+    /// An open box's outline (`--checkbox-border-color`, `--text-faint`).
+    pub checkbox_border: Option<Color>,
+    /// The tick, on the fill (`--checkbox-marker-color`, `--text-on-accent`).
+    pub checkbox_tick: Option<Color>,
+    /// A box's corner radius, in world units (`--checkbox-radius`,
+    /// `--radius-s`).
+    pub checkbox_radius: f32,
 }
 
 impl Default for Theme {
@@ -87,6 +100,11 @@ impl Default for Theme {
             font_features_mono: &[],
             card_radius: 8.0,
             frame_radius: 12.0,
+            checkbox: None,
+            checkbox_border: None,
+            checkbox_tick: None,
+            // Obsidian's `--radius-s`.
+            checkbox_radius: 4.0,
         }
     }
 }
@@ -235,6 +253,10 @@ impl Theme {
             css,
             &["--font-monospace-feature", "--monospace-font-feature"],
         );
+        // Clamped as a theme file's radii are: a box is a few pixels across.
+        if let Some(radius) = css_px(css, &["--checkbox-radius", "--radius-s"]) {
+            theme.checkbox_radius = radius.clamp(0.0, 16.0);
+        }
         theme
     }
 
@@ -283,6 +305,11 @@ impl Theme {
                 .or_else(|| get(&format!("--text-title-h{level}")))
                 .unwrap_or(self.accent);
         }
+        // A task's box. A theme seldom names these: Obsidian's own sheet
+        // sets them from the roles they fall back to here.
+        self.checkbox = get("--checkbox-color");
+        self.checkbox_border = get("--checkbox-border-color").or_else(|| get("--text-faint"));
+        self.checkbox_tick = get("--checkbox-marker-color").or_else(|| get("--text-on-accent"));
     }
 }
 
@@ -411,6 +438,26 @@ fn first_family(value: &str) -> Option<String> {
 
 /// The first plain integer value declared for `--name` anywhere in the sheet
 /// (e.g. `--font-normal: 450`). `var()`/`calc()` values are skipped.
+/// The first of `keys` given a length in px anywhere in the sheet (`4px`),
+/// in px. One given as a `var()` is passed over for the next key.
+fn css_px(css: &str, keys: &[&str]) -> Option<f32> {
+    keys.iter().find_map(|key| {
+        let mut search = css;
+        while let Some(idx) = search.find(key) {
+            let after = &search[idx + key.len()..];
+            search = after;
+            let Some(value) = after.trim_start().strip_prefix(':') else {
+                continue;
+            };
+            let end = value.find([';', '}']).unwrap_or(value.len());
+            if let Some(Ok(px)) = value[..end].trim().strip_suffix("px").map(|n| n.trim().parse::<f32>()) {
+                return Some(px);
+            }
+        }
+        None
+    })
+}
+
 fn css_number(css: &str, key: &str) -> Option<u16> {
     let mut search = css;
     while let Some(idx) = search.find(key) {
@@ -907,6 +954,25 @@ mod tests {
         let theme = Theme::from_css(css);
         assert_eq!(theme.font_text, Some("Inter"));
         assert_eq!(theme.font_mono, Some("Cascadia Code"));
+    }
+
+    #[test]
+    fn reads_a_stylesheets_checkbox() {
+        // Named, as a theme may; or by the roles Obsidian's own sheet sets
+        // them from, which a theme names far more often.
+        let css = "body{--radius-s:6px}.theme-dark{--checkbox-color:#ff0000;--text-faint:#00ff00;--text-on-accent:#0000ff}";
+        let theme = Theme::from_css(css);
+        assert_eq!(theme.checkbox, Some(Color::from_rgb8(0xff, 0, 0)));
+        assert_eq!(theme.checkbox_border, Some(Color::from_rgb8(0, 0xff, 0)));
+        assert_eq!(theme.checkbox_tick, Some(Color::from_rgb8(0, 0, 0xff)));
+        assert_eq!(theme.checkbox_radius, 6.0);
+        // `--checkbox-radius` given as a `var()` is passed over for the length.
+        let named = Theme::from_css("body{--checkbox-radius:var(--radius-s);--radius-s:3px}");
+        assert_eq!(named.checkbox_radius, 3.0);
+        // None of it, and the app's own.
+        let plain = Theme::from_css(".theme-dark{--text-normal:#fff}");
+        assert_eq!((plain.checkbox, plain.checkbox_border, plain.checkbox_tick), (None, None, None));
+        assert_eq!(plain.checkbox_radius, Theme::default().checkbox_radius);
     }
 
     #[test]
