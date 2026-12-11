@@ -2120,10 +2120,42 @@ fn themes() {
         tour.frame(&mut sheet, name);
     }
     tour.save(sheet, 2);
+
+    // A vault's own themes, every one installed, not only Obsidian's: listed
+    // in a section of their own, and previewed as the highlight passes.
+    let vault = std::env::temp_dir().join(format!("thinkboard-tour-vault-themes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&vault);
+    for (name, background, card, text, accent) in [
+        ("Forest", "#16241c", "#1f3327", "#d8e6dc", "#7cc49a"),
+        ("Plum", "#22182a", "#2f2238", "#e6dcec", "#c59ae0"),
+        ("Slate", "#1c2128", "#262d36", "#dde3ea", "#79a7d8"),
+    ] {
+        let folder = vault.join(".obsidian/themes").join(name);
+        std::fs::create_dir_all(&folder).expect("a theme's folder");
+        let css = format!(
+            ".theme-dark {{ --background-primary: {background}; --background-secondary: {card}; --text-normal: {text}; --interactive-accent: {accent}; }}"
+        );
+        std::fs::write(folder.join("theme.css"), css).expect("a theme");
+    }
+    std::fs::write(vault.join(".obsidian/appearance.json"), r#"{"cssTheme": "Slate"}"#).expect("Obsidian's choice");
+    tour.app.config.vault = vault.to_string_lossy().into_owned();
+    tour.app.config.theme.clear();
+    let _ = tour.app.config.adopt_vault_theme();
+    if let Some(stream) = task::into_stream(tour.app.apply_theme_css()) {
+        tour.tasks.push(stream);
+    }
+    tour.palette("theme");
+    tour.settle_until(|app| app.theme_picker.as_ref().is_some_and(|picker| picker.vault_read()));
+    tour.shot("vault-themes");
+    tour.named(key::Named::ArrowDown);
+    tour.settle();
+    tour.shot("vault-theme-previewed");
+    tour.named(key::Named::Enter);
+    tour.settle();
+    tour.shot("vault-theme-chosen");
+    let _ = std::fs::remove_dir_all(&vault);
 }
 
-/// What a card can be besides text: an image, an embedded note, an
-/// attachment, a web link — from a vault made for them.
 /// Obsidian's embeds and wikilinks, from a vault on disk: a daily note in its
 /// own folder, sized as Obsidian left it (so it scrolls); a section; a note
 /// embedding a note; one that isn't there yet; plain links. Then an embed
@@ -2264,6 +2296,8 @@ fn embeds() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What a card can be besides text: an image, an embedded note, an
+/// attachment, a web link — from a vault made for them.
 fn card_kinds() {
     let dir = std::env::temp_dir().join(format!("thinkboard-tour-kinds-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

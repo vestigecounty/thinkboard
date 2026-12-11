@@ -486,6 +486,8 @@ pub(crate) enum Message {
     /// Keep the highlighted theme (Enter), or a clicked one.
     CommitTheme,
     PickTheme(String),
+    /// The vault's themes, read for the theme picker to preview.
+    VaultThemesRead(theme_picker::VaultThemes),
 
     /// Model picker (from the palette): the same panel over whatever the AI
     /// endpoint says it serves, and the fetch that fills it.
@@ -1522,6 +1524,7 @@ impl App {
             Message::OpenThemePicker => return self.open_theme_picker(),
             Message::CommitTheme => return self.commit_theme(),
             Message::PickTheme(name) => return self.pick_theme(&name),
+            Message::VaultThemesRead(themes) => return self.vault_themes_read(themes),
 
             Message::OpenFontPicker => return self.open_font_picker(),
             Message::CommitFont => return self.commit_font(),
@@ -1851,6 +1854,7 @@ impl App {
             (picker::Panel::Provider, ..) => self.provider_picker.as_ref().map_or_else(Vec::new, |picker| {
                 self.provider_listing(&picker.state.query).1.into_iter().map(|(heads, _)| heads).collect()
             }),
+            (picker::Panel::Theme, ..) => self.theme_headers().into_iter().map(|(heads, _)| heads).collect(),
             _ => Vec::new(),
         }
     }

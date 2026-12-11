@@ -2425,6 +2425,93 @@ fn only_one_panel_is_open_at_a_time_including_the_theme_picker() {
     assert!(app.theme_picker.is_none(), "and so does the find bar");
 }
 
+/// An app over a vault with these Obsidian themes installed — each a
+/// stylesheet giving the background its colour — Obsidian set to `active`,
+/// and that one adopted, as a launch adopts it.
+fn app_with_vault_themes(name: &str, themes: &[(&str, &str)], active: &str) -> (App, PathBuf) {
+    let vault = std::env::temp_dir().join(format!("tb-vault-themes-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&vault);
+    for (theme, color) in themes {
+        let folder = vault.join(".obsidian/themes").join(theme);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("theme.css"), format!(".theme-dark {{ --background-primary: {color}; }}")).unwrap();
+    }
+    std::fs::write(vault.join(".obsidian/appearance.json"), format!(r#"{{"cssTheme": "{active}"}}"#)).unwrap();
+    let mut app = app_with(two_nodes(), Vec::new());
+    app.config.vault = vault.to_string_lossy().into_owned();
+    assert!(app.config.adopt_vault_theme());
+    (app, vault)
+}
+
+/// Opens the theme picker, and reads the vault's themes as its task would.
+fn open_theme_picker(app: &mut App) {
+    let task = app.update(Message::OpenThemePicker);
+    for message in finish(task) {
+        send(app, message);
+    }
+}
+
+fn background(app: &App) -> iced::Color {
+    app.theme.background
+}
+
+#[test]
+fn every_theme_installed_in_the_vault_is_offered_and_kept_by_name() {
+    let (mut app, vault) = app_with_vault_themes("picked", &[("Primary", "#102030"), ("Minimal", "#405060")], "Primary");
+    open_theme_picker(&mut app);
+    let picker = app.theme_picker.as_ref().expect("open");
+    let rows: Vec<(String, String)> = app.theme_rows(picker).into_iter().map(|row| (row.title.into_owned(), row.detail.into_owned())).collect();
+    // The row that follows Obsidian, saying what that is now; then the
+    // vault's themes, Obsidian's marked; then ours.
+    assert_eq!(rows[0].0, "Obsidian's theme (Primary)");
+    assert_eq!(rows[1], ("Minimal".to_owned(), String::new()));
+    assert_eq!(rows[2], ("Primary".to_owned(), "Obsidian's".to_owned()));
+    assert!(rows.iter().any(|(title, _)| title == "Nord"));
+    assert_eq!(app.theme_headers(), [(0, "In the vault"), (3, "ThinkBoard")]);
+
+    // Previewed as it's highlighted, from the stylesheet read.
+    send(&mut app, Message::PanelNav(picker::Panel::Theme, picker::Nav::First));
+    send(&mut app, Message::PanelNav(picker::Panel::Theme, picker::Nav::Step(1)));
+    assert_eq!(background(&app), iced::Color::from_rgb8(0x40, 0x50, 0x60));
+
+    // Kept by name, which adopting Obsidian's theme again doesn't undo.
+    send(&mut app, Message::CommitTheme);
+    assert_eq!(app.config.theme, "vault:Minimal");
+    let _ = app.config.adopt_vault_theme();
+    assert_eq!(app.config.theme, "vault:Minimal");
+    let (theme, _) = theme_store::resolve_base(&app.config);
+    assert_eq!(theme.background, iced::Color::from_rgb8(0x40, 0x50, 0x60), "Minimal, after a relaunch too");
+    let _ = std::fs::remove_dir_all(&vault);
+}
+
+#[test]
+fn a_vault_theme_previewed_and_dismissed_is_put_back() {
+    let (mut app, vault) = app_with_vault_themes("dismissed", &[("Primary", "#102030"), ("Minimal", "#405060")], "Primary");
+    let _ = app.apply_theme_css();
+    let before = background(&app);
+    assert_eq!(before, iced::Color::from_rgb8(0x10, 0x20, 0x30), "Obsidian's, adopted");
+    open_theme_picker(&mut app);
+    send(&mut app, Message::PanelNav(picker::Panel::Theme, picker::Nav::First));
+    send(&mut app, Message::PanelNav(picker::Panel::Theme, picker::Nav::Step(1)));
+    assert_ne!(background(&app), before);
+    send(&mut app, Message::ClosePanel(picker::Panel::Theme));
+    assert_eq!(background(&app), before);
+    assert_eq!(app.config.theme, "");
+    let _ = std::fs::remove_dir_all(&vault);
+}
+
+#[test]
+fn a_vault_theme_no_longer_there_falls_back_to_obsidians() {
+    let (mut app, vault) = app_with_vault_themes("gone", &[("Primary", "#102030")], "Primary");
+    app.config.theme = "vault:Removed".to_owned();
+    let (theme, _) = theme_store::resolve_base(&app.config);
+    assert_eq!(theme.background, iced::Color::from_rgb8(0x10, 0x20, 0x30));
+    // And a name that would climb out of the vault's themes is no theme.
+    app.config.theme = "vault:../../elsewhere".to_owned();
+    assert_eq!(theme_store::resolve_base(&app.config).0.background, iced::Color::from_rgb8(0x10, 0x20, 0x30));
+    let _ = std::fs::remove_dir_all(&vault);
+}
+
 #[test]
 fn the_theme_picker_can_hand_the_board_back_to_the_stylesheet() {
     // A named theme wins over `theme_css`, so without a way to clear the name

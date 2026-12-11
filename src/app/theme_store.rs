@@ -27,6 +27,24 @@ const BUILT_IN: &[(&str, &str)] = &[
     ("Monokai", include_str!("../themes/monokai.json")),
 ];
 
+/// What a theme installed in the vault is called in `config.theme`: its
+/// folder's name, after this — `vault:Minimal` — so one can't be taken for a
+/// theme of ours of the same name. Kept by name like ours, and not as
+/// `theme_css`: that's where the vault's *active* theme is adopted
+/// (`Config::adopt_vault_theme`), which would take a stylesheet from
+/// `.obsidian/themes` for its own and put Obsidian's back on the next launch.
+pub(super) const VAULT_PREFIX: &str = "vault:";
+
+/// The vault theme `name` names, if it names one.
+pub(super) fn vault_theme(name: &str) -> Option<&str> {
+    name.trim().strip_prefix(VAULT_PREFIX)
+}
+
+/// A theme's name as a person reads it: a vault theme's, less the prefix.
+pub(super) fn display_name(name: &str) -> &str {
+    vault_theme(name).unwrap_or(name.trim())
+}
+
 /// Where a user's own themes live, beside their config.
 pub(super) fn user_dir() -> Option<PathBuf> {
     crate::config::config_dir().map(|dir| dir.join("themes"))
@@ -89,7 +107,8 @@ pub(super) fn find(name: &str) -> Option<ThemeFile> {
 /// default stands.
 pub(super) fn resolve(config: &crate::config::Config) -> Option<crate::theme::Theme> {
     let name = config.theme.trim();
-    if name.is_empty() {
+    // A vault's is a stylesheet, which `resolve_base` reads.
+    if name.is_empty() || vault_theme(name).is_some() {
         return None;
     }
     let Some(file) = find(name) else {
@@ -113,6 +132,16 @@ pub(super) fn resolve(config: &crate::config::Config) -> Option<crate::theme::Th
 pub(super) fn resolve_base(
     config: &crate::config::Config,
 ) -> (crate::theme::Theme, Vec<Vec<u8>>) {
+    // A theme installed in the vault, named: its stylesheet, as the vault's
+    // active one is read. One no longer there falls back as a name we have
+    // no theme for does.
+    if let Some(name) = vault_theme(&config.theme) {
+        let css = vault_theme_css(config, name).and_then(|path| std::fs::read_to_string(path).ok());
+        match css {
+            Some(css) => return from_stylesheet(&css),
+            None => eprintln!("theme: no theme called \"{name}\" in the vault — using the next one"),
+        }
+    }
     if let Some(theme) = resolve(config) {
         // A named theme has no embedded faces — it names families, and finding
         // them is the font database's job.
@@ -132,8 +161,23 @@ pub(super) fn resolve_base(
     let Some(css) = css else {
         return (crate::theme::Theme::default(), Vec::new());
     };
-    let mut theme = crate::theme::Theme::from_css(&css);
-    let mut fonts = crate::theme::embedded_fonts(&css);
+    from_stylesheet(&css)
+}
+
+/// The stylesheet of the theme `name` installed in the configured vault.
+pub(super) fn vault_theme_css(config: &crate::config::Config, name: &str) -> Option<PathBuf> {
+    let vault = config.vault.trim();
+    (!vault.is_empty()).then(|| thinkboard_core::vault::installed_theme(std::path::Path::new(vault), name)).flatten()
+}
+
+/// An Obsidian stylesheet as a theme, with the faces it embeds — the vault's
+/// active theme, one picked by hand, one installed in the vault and named.
+/// Before [`crate::theme::Theme::use_font`], which reads the font database
+/// and so waits until the faces are in it; with no other state, so it can be
+/// done off the main thread, as the theme picker reads the vault's.
+pub(super) fn from_stylesheet(css: &str) -> (crate::theme::Theme, Vec<Vec<u8>>) {
+    let mut theme = crate::theme::Theme::from_css(css);
+    let mut fonts = crate::theme::embedded_fonts(css);
     fonts.extend(crate::theme::synth_weight_faces(
         &fonts,
         &[theme.weight_normal, theme.weight_bold],

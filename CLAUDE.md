@@ -557,8 +557,9 @@ card with no bitmap draws its Markdown live, in whatever colours the theme now
 says — so the picker recolours and invalidates on each keypress and leaves the
 rasterizing until a theme is actually chosen. Clusters fall back the same way.
 
-Precedence is `config.theme` (by name) → `config.theme_css` (a stylesheet, which
-is what a vault's Obsidian theme feeds) → the built-in default. That order lives
+Precedence is `config.theme` (by name — ours, or one installed in the vault)
+→ `config.theme_css` (a stylesheet, which is what a vault's Obsidian theme
+feeds) → the built-in default. That order lives
 in **`theme_store::resolve_base`, and only there** — it used to be written out
 three times (the startup font pass, `App::new`, the live swap), and those have to
 agree or a theme looks one way when you pick it and another after a relaunch.
@@ -569,6 +570,20 @@ Obsidian stylesheet — or to the built-in palette when there isn't one, which i
 what the row says it will do. Without it, trying one of ours on made a vault's
 own theme unreachable. The settings form's Theme row opens the same picker
 (over the form) and its Reset clears the name the same way.
+
+**Every theme installed in the vault is offered, not only Obsidian's.** A
+vault keeps them in `.obsidian/themes/<name>/theme.css`
+(`vault::installed_themes`); the picker lists them in a section of their own
+above ours, the one Obsidian has on marked, and its first row names what
+following Obsidian gives you now ("Obsidian's theme (Primary)"). One chosen
+is kept **by name**, `vault:Minimal` in `config.theme`, read from its
+stylesheet by `resolve_base` as the adopted one is (`from_stylesheet`) —
+not as `theme_css`, which is where the active theme is adopted: a stylesheet
+in `.obsidian/themes` counts as the vault's (`is_vault_theme`), and the next
+launch would have put Obsidian's back. One that's gone from the vault falls
+back as a name with no theme does. The stylesheets, which can embed their
+fonts, are read off the main thread as the picker opens, and a theme's faces
+reach both font systems the first time it's previewed, once.
 
 **The font is config, not theme.** `config.font` names a body family and
 `Theme::use_font` layers it over whatever the theme asked for, as the last step

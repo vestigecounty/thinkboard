@@ -114,6 +114,36 @@ pub fn active_theme(root: &Path) -> Option<PathBuf> {
     css.is_file().then_some(css)
 }
 
+/// Every Obsidian theme installed in the vault at `root`, by name, with its
+/// stylesheet: each folder of `.obsidian/themes` holding a `theme.css`, by
+/// name — not only the one Obsidian has on ([`active_theme`]).
+pub fn installed_themes(root: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(listing) = std::fs::read_dir(root.join(".obsidian").join("themes")) else {
+        return Vec::new();
+    };
+    let mut themes: Vec<(String, PathBuf)> = listing
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let css = entry.path().join("theme.css");
+            (!name.starts_with('.') && css.is_file()).then_some((name, css))
+        })
+        .collect();
+    themes.sort_by_key(|(name, _)| name.to_lowercase());
+    themes
+}
+
+/// The stylesheet of the theme called `name` installed in the vault at
+/// `root`, if there is one. A name is a folder's, never a path: one that
+/// would climb out of `.obsidian/themes` is no theme.
+pub fn installed_theme(root: &Path, name: &str) -> Option<PathBuf> {
+    if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+        return None;
+    }
+    let css = root.join(".obsidian").join("themes").join(name).join("theme.css");
+    css.is_file().then_some(css)
+}
+
 /// Whether `path` is a theme we resolved from `vault` ourselves, rather than
 /// one the user pointed at by hand.
 ///
@@ -291,6 +321,25 @@ mod tests {
             found.entries.iter().map(CanvasEntry::name).collect::<Vec<_>>(),
             ["New", "Old"]
         );
+    }
+
+    #[test]
+    fn every_installed_theme_is_listed_by_name() {
+        let vault = Temp::new("themes");
+        vault.file(".obsidian/themes/Typewriter/theme.css");
+        vault.file(".obsidian/themes/minimal/theme.css");
+        vault.file(".obsidian/themes/Primary/theme.css");
+        // A folder without a stylesheet isn't a theme.
+        vault.file(".obsidian/themes/Half installed/manifest.json");
+        let names: Vec<String> = installed_themes(&vault.0).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["minimal", "Primary", "Typewriter"]);
+        assert!(installed_theme(&vault.0, "Primary").is_some_and(|css| css.ends_with("Primary/theme.css")));
+        assert_eq!(installed_theme(&vault.0, "Half installed"), None);
+        // A name, not a way out of the folder.
+        vault.file("theme.css");
+        assert_eq!(installed_theme(&vault.0.join(".obsidian/themes/Primary"), ".."), None);
+        assert_eq!(installed_theme(&vault.0, "../../x"), None);
+        assert!(installed_themes(&vault.0.join("nowhere")).is_empty());
     }
 
     #[test]

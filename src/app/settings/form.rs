@@ -1584,8 +1584,9 @@ fn impact<'a>(look: Look, level: usize, words: &'static str) -> Element<'a, Mess
 fn theme_chain<'a>(config: &Config, look: Look) -> Element<'a, Message> {
     let named = config.theme.trim();
     let css = config.theme_css.as_deref().map(str::trim).filter(|css| !css.is_empty());
+    let shown = crate::app::theme_store::display_name(named);
     let steps = [
-        (if named.is_empty() { "Named theme".to_owned() } else { format!("Named: {named}") }, !named.is_empty()),
+        (if named.is_empty() { "Named theme".to_owned() } else { format!("Named: {shown}") }, !named.is_empty()),
         (css.map_or_else(|| "Obsidian CSS".to_owned(), |css| css_label(css, config)), named.is_empty() && css.is_some()),
         ("Built-in".to_owned(), named.is_empty() && css.is_none()),
     ];
@@ -1635,7 +1636,8 @@ fn vault_theme_name(css: &str) -> String {
 fn theme_name(config: &Config) -> String {
     let named = config.theme.trim();
     if !named.is_empty() {
-        return named.to_owned();
+        // A vault's by its own name, as Obsidian calls it.
+        return crate::app::theme_store::display_name(named).to_owned();
     }
     match config.theme_css.as_deref().map(str::trim).filter(|css| !css.is_empty()) {
         Some(css) if hand_picked_css(config) => {
