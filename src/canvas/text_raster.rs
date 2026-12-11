@@ -1122,12 +1122,20 @@ fn flow_pieces(
             /// Its bullet or number, the indent before it included, and how
             /// wide that is.
             lead: (f32, Buffer),
-            /// A task's box, likewise.
-            mark: Option<(f32, Buffer)>,
+            /// A task's box: how wide its cell is, how far in the box stands,
+            /// and the box.
+            mark: Option<(f32, f32, Buffer)>,
             /// How many digits its number has: none for a bullet.
             digits: usize,
         },
     }
+    // A box stands in a cell as wide as the wider of the two, ticked or
+    // not, centred in it, as a number's digits are in tabular figures. A
+    // face can have the one and not the other — Arial, Georgia and Courier
+    // New have □ but not ☑, which falls back to a face five pixels wider —
+    // and set at its own width, a ticked task's text stood right of an open
+    // one's, and moved as it was ticked.
+    let mut cell: Option<f32> = None;
     let lines: Vec<(std::ops::Range<usize>, Line)> = lines
         .into_iter()
         .map(|line| {
@@ -1144,7 +1152,16 @@ fn flow_pieces(
             let (lead, mark): (Vec<_>, Vec<_>) = marker.into_iter().partition(|(_, attrs)| span(attrs).task.is_none());
             let digits = lead.iter().map(|(text, _)| text.chars().filter(char::is_ascii_digit).count()).sum();
             let lead = shape_gutter(font_system, lead, setting, theme);
-            let mark = (!mark.is_empty()).then(|| shape_gutter(font_system, mark, setting, theme));
+            let mark = mark.first().map(|(_, attrs)| attrs.clone()).map(|attrs| {
+                let cell = *cell.get_or_insert_with(|| {
+                    [markdown::OPEN_BOX, markdown::TICKED_BOX]
+                        .map(|text| shape_gutter(font_system, vec![(text, attrs.clone())], setting, theme).0)
+                        .into_iter()
+                        .fold(0.0, f32::max)
+                });
+                let (width, buffer) = shape_gutter(font_system, mark, setting, theme);
+                (cell, ((cell - width) / 2.0).max(0.0), buffer)
+            });
             (line, Line::Item { depth: depth.max(1), body, lead, mark, digits })
         })
         .collect();
@@ -1228,11 +1245,11 @@ fn flow_pieces(
                 // A bullet at the list's edge, a number stood in as it's
                 // short of digits; a box after it, in its list's column.
                 let at = list_of[i].map_or(lead.0, |list| column[list]);
-                let x = at + mark.as_ref().map_or(0.0, |(width, _)| *width);
+                let x = at + mark.as_ref().map_or(0.0, |(cell, ..)| *cell);
                 hang.resize(depth, x);
                 hang.push(x);
                 let mut gutter = vec![(stand_in(i, digits, lead.0), lead.1)];
-                gutter.extend(mark.map(|(_, buffer)| (at, buffer)));
+                gutter.extend(mark.map(|(_, inset, buffer)| (at + inset, buffer)));
                 runs.push(Run { text: body..line.end, lines: 1, x, list: true, gutter });
             }
         }
@@ -2351,9 +2368,32 @@ mod measure_tests {
         let boxes: Vec<&TextRun> = runs.iter().filter(|run| run.task.is_some()).collect();
         assert_eq!(boxes.len(), 2);
         assert!(boxes[0].x > at("1.").x + 5.0 && boxes[0].x < at("Pack").x, "number, box, text");
-        assert!((boxes[0].x - boxes[1].x).abs() < 0.5 && (at("Pack").x - at("Book").x).abs() < 0.5);
+        let centre = |run: &TextRun| run.x + run.width / 2.0;
+        assert!((centre(boxes[0]) - centre(boxes[1])).abs() < 0.5 && (at("Pack").x - at("Book").x).abs() < 0.5);
         let wrapped = runs.iter().find(|run| run.y > at("Pack").y + 1.0 && run.y < at("Book").y - 1.0).expect("it wraps");
         assert!((wrapped.x - at("Pack").x).abs() < 0.5, "wrapped under its text, past the box");
+    }
+
+    #[test]
+    fn a_ticked_tasks_text_starts_where_an_open_ones_does() {
+        // Arial has □ and not ☑, which falls back to a face five pixels
+        // wider: each box stands centred in a cell as wide as the wider,
+        // and the text after it. (Where there's no Arial, another face
+        // stands in, and it holds there too.)
+        warm_up();
+        let theme = Theme { font_text: Some("Arial"), ..Theme::default() };
+        // Text no other test lays out: the layout cache isn't keyed by face.
+        let text = "- [ ] Ferry times\n- [x] Sunscreen\n\n1. [x] Tickets\n2. [ ] Ferry back";
+        let wrap = card_text_wrap(260.0);
+        let runs = with_layout(text.into(), 260.0, 400.0, wrap, 17.0, theme, false, |layout| layout.runs.clone());
+        let at = |text: &str| runs.iter().find(|run| run.text.starts_with(text)).unwrap_or_else(|| panic!("no run {text:?}"));
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+        let centre = |run: &TextRun| run.x + run.width / 2.0;
+        let boxes: Vec<&TextRun> = runs.iter().filter(|run| run.task.is_some()).collect();
+        assert_eq!(boxes.len(), 4);
+        assert!(near(at("Ferry times").x, at("Sunscreen").x), "{} {}", at("Ferry times").x, at("Sunscreen").x);
+        assert!(near(at("Tickets").x, at("Ferry back").x), "{} {}", at("Tickets").x, at("Ferry back").x);
+        assert!(near(centre(boxes[0]), centre(boxes[1])) && near(centre(boxes[2]), centre(boxes[3])), "{boxes:?}");
     }
 
     #[test]

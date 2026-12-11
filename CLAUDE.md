@@ -227,7 +227,10 @@ The grid's rules are drawn like the quote bars: before the clip, by arithmetic.
 newline — start under its text, not back under its bullet or box, as
 Obsidian sets them; a buffer has no hanging indent, so an item's text is laid
 out in a buffer of its own, a column narrower, beside its bullet in another
-(`text_raster::flow_pieces`), the bullet on its text's baseline. The parser
+(`text_raster::flow_pieces`), the bullet on its text's baseline. A task's
+box stands centred in a cell as wide as the wider of □ and ☑, so ticking
+one doesn't move its text: Arial has □ and not ☑, which falls back to a
+face five pixels wider, and CI's Linux and Windows faces differ too. The parser
 says which spans are in an item, how deep, and which are its bullet
 (`Span::list`, `Span::marker`); a nested item keeps the indent the parser
 gives it. A blank line a buffer ends on is counted back in, since cosmic-text
@@ -1538,7 +1541,9 @@ function — `click`, `drag`, `type_text`, `chord`, `shot` — added to `SCENES`
 Prefer gestures to `send(Message::…)`: a message skips the widget that would
 have published it, which is exactly the part a new user meets first.
 `TOUR_THEME` / `TOUR_THEME_CSS` render it in a named theme or an Obsidian
-stylesheet, to see the app as a particular user has it.
+stylesheet, to see the app as a particular user has it, and `TOUR_FONT` in
+a body font: `Arial` is nearer what Linux and Windows draw than the system
+face, which has glyphs theirs lack.
 
 `resize` changes the window's size, as dragging its corner does — the
 `small_windows` scene walks the panels and menus down to 360 px wide.

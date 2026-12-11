@@ -20,6 +20,11 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, LinkType, Op
 pub(crate) const EXTENSIONS: Options =
     Options::ENABLE_TASKLISTS.union(Options::ENABLE_TABLES).union(Options::ENABLE_WIKILINKS);
 
+/// A task's box, open and ticked, as drawn: the space after it is the gap
+/// before its text.
+pub const OPEN_BOX: &str = "\u{25A1} ";
+pub const TICKED_BOX: &str = "\u{2611} ";
+
 /// A run of text sharing one style.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Span {
@@ -429,7 +434,7 @@ fn document(source: &str, embeds: &Embeds, open: &mut Vec<String>) -> Vec<Span> 
                     // □ and ☑ rather than the ☐ that pairs with ☑ by name:
                     // the system UI face has □ and ☑ at one size, and no ☐ —
                     // which fell back to Menlo, a size smaller and lighter.
-                    let text = format!("{} ", if checked { '\u{2611}' } else { '\u{25A1}' });
+                    let text = (if checked { TICKED_BOX } else { OPEN_BOX }).to_owned();
                     out.push(Span { text, muted: checked, task: Some(tasks), ..marker });
                 }
                 // Counted whether or not a box was drawn, to stay in step

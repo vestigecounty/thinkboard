@@ -1206,12 +1206,17 @@ fn launch(document: impl FnOnce(&ColorTheme) -> CanvasDocument, windowed: bool, 
     let mut config = config::Config::default();
     // A theme of the caller's, for looking at the app as a particular user
     // has it: `TOUR_THEME` names a built-in one, `TOUR_THEME_CSS` points at an
-    // Obsidian stylesheet the way a vault's does.
+    // Obsidian stylesheet the way a vault's does, and `TOUR_FONT` a body
+    // font — Arial, say, which as Linux's and Windows' faces do has glyphs
+    // the system face here hasn't, and lacks others.
     if let Ok(name) = std::env::var("TOUR_THEME") {
         config.theme = name;
     }
     if let Ok(path) = std::env::var("TOUR_THEME_CSS") {
         config.theme_css = Some(path);
+    }
+    if let Ok(font) = std::env::var("TOUR_FONT") {
+        config.font = font;
     }
     let (mut theme, embedded_fonts) = theme_store::resolve_base(&config);
     if !embedded_fonts.is_empty() {
