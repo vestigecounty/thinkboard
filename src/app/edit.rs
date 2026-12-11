@@ -1116,6 +1116,16 @@ impl App {
                 // down the card and take the runs after it there too.
                 let mut from = 0;
                 for (i, run) in runs.iter().enumerate() {
+                    // A list item's bullet, number or box isn't written so in
+                    // the source: a "2." drawn for a list numbered 1, 1, 1
+                    // could turn up further down it, and take the runs after
+                    // it there too.
+                    if run.marker {
+                        if i == target {
+                            return None;
+                        }
+                        continue;
+                    }
                     if run.embed > 0 {
                         if i == target {
                             let at = from + source.get(from..)?.find("![[")?;

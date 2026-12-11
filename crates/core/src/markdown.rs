@@ -68,8 +68,9 @@ pub struct Span {
     /// an item nested in one. An item's lines after its first — wrapped, or
     /// broken by a newline — hang under its text, not under its bullet.
     pub list: u8,
-    /// Part of a list item's bullet or box, or the indent before it: what
-    /// the item's first line starts with, which its text is set beside.
+    /// Part of a list item's bullet, number or box, or the indent before
+    /// it: what the item's first line starts with, which its text is set
+    /// beside.
     pub marker: bool,
 }
 
@@ -154,7 +155,9 @@ fn document(source: &str, embeds: &Embeds, open: &mut Vec<String>) -> Vec<Span> 
     let mut in_embed = 0u32;
     let mut embeds_met = 0u16;
     let mut heading = 0u8;
-    let mut list_depth = 0usize;
+    // The lists open, outermost first: a numbered one's next number, and
+    // `None` for one of bullets.
+    let mut lists: Vec<Option<u64>> = Vec::new();
     // List items open, the innermost's depth: what each span is stamped
     // with (`Span::list`).
     let mut items = 0u8;
@@ -274,20 +277,32 @@ fn document(source: &str, embeds: &Embeds, open: &mut Vec<String>) -> Vec<Span> 
                     link_url = Some(dest_url.to_string());
                 }
                 Tag::CodeBlock(kind) => code_block = Some(CodeLang::new(&kind)),
-                Tag::List(_) => {
+                Tag::List(start) => {
                     // A list inside an item starts on a line of its own. In a
                     // tight list nothing else ends the item's text — no
                     // paragraph closes — and the nested items ran on after it.
-                    if list_depth > 0 && out.last().is_some_and(|s| !s.text.ends_with('\n')) {
+                    if !lists.is_empty() && out.last().is_some_and(|s| !s.text.ends_with('\n')) {
                         push!(plain("\n", false, false, false, 0, None));
                     }
-                    list_depth += 1;
+                    lists.push(start);
                 }
                 Tag::BlockQuote(_) => quote_depth += 1,
                 Tag::Item => {
                     items = items.saturating_add(1);
-                    let indent = "    ".repeat(list_depth.saturating_sub(1));
-                    push!(Span { marker: true, ..plain(&format!("{indent}\u{2022} "), false, false, false, 0, None) });
+                    let indent = "    ".repeat(lists.len().saturating_sub(1));
+                    // A numbered list's items count on from the number it
+                    // starts at, whatever they're numbered in the source, and
+                    // with a full stop, whichever it was written with — as
+                    // Obsidian draws them.
+                    let marker = match lists.last_mut() {
+                        Some(Some(next)) => {
+                            let number = *next;
+                            *next = next.saturating_add(1);
+                            format!("{indent}{number}. ")
+                        }
+                        _ => format!("{indent}\u{2022} "),
+                    };
+                    push!(Span { marker: true, ..plain(&marker, false, false, false, 0, None) });
                 }
                 Tag::Table(aligns) => {
                     table = Some(Table { id: tables, aligns, row: 0, column: 0, header: false });
@@ -356,12 +371,12 @@ fn document(source: &str, embeds: &Embeds, open: &mut Vec<String>) -> Vec<Span> 
                 }
                 TagEnd::BlockQuote(_) => quote_depth = quote_depth.saturating_sub(1),
                 TagEnd::List(_) => {
-                    list_depth = list_depth.saturating_sub(1);
+                    lists.pop();
                     // Only the outermost list closes a block, a blank line
                     // after it — which a loose list's last paragraph has
                     // left already; a nested one hands back to the item
                     // it's in.
-                    if list_depth == 0 {
+                    if lists.is_empty() {
                         let breaks = "\n".repeat(2usize.saturating_sub(line_breaks(&out)));
                         push!(plain(&breaks, false, false, false, 0, None));
                     }
@@ -397,21 +412,25 @@ fn document(source: &str, embeds: &Embeds, open: &mut Vec<String>) -> Vec<Span> 
             Event::Rule => {
                 push!(plain("\u{2014}\u{2014}\u{2014}\n\n", false, false, false, 0, None))
             }
-            // Arrives just after its item opened, so the bullet that item
-            // pushed is the last span: a box goes in its place — a span of
-            // its own, apart from a nested item's indent, so that a click
-            // finds the box and not the space before it.
+            // Arrives just after its item opened, so the marker that item
+            // pushed is the last span. A box goes in a bullet's place, and
+            // after a number, which a numbered task keeps, as Obsidian
+            // shows it — a span of its own, apart from a nested item's
+            // indent or its number, so that a click finds the box and not
+            // the space before it.
             Event::TaskListMarker(checked) => {
-                if let Some(bullet) = out.pop_if(|s| s.text.ends_with("\u{2022} ")) {
-                    let indent = bullet.text.trim_end_matches("\u{2022} ").to_owned();
-                    if !indent.is_empty() {
-                        out.push(Span { text: indent, ..bullet.clone() });
+                if let Some(marker) = out.pop_if(|s| s.marker) {
+                    match marker.text.strip_suffix("\u{2022} ") {
+                        Some(indent) if !indent.is_empty() => out.push(Span { text: indent.to_owned(), ..marker.clone() }),
+                        Some(_) => {}
+                        // A finished task's number is set back with it.
+                        None => out.push(Span { muted: checked, ..marker.clone() }),
                     }
                     // □ and ☑ rather than the ☐ that pairs with ☑ by name:
                     // the system UI face has □ and ☑ at one size, and no ☐ —
                     // which fell back to Menlo, a size smaller and lighter.
                     let text = format!("{} ", if checked { '\u{2611}' } else { '\u{25A1}' });
-                    out.push(Span { text, muted: checked, task: Some(tasks), ..bullet });
+                    out.push(Span { text, muted: checked, task: Some(tasks), ..marker });
                 }
                 // Counted whether or not a box was drawn, to stay in step
                 // with `toggle_task`, which counts every marker.
@@ -853,6 +872,41 @@ mod tests {
         assert_eq!(boxes, [("\u{25A1} ", Some(0)), ("\u{2611} ", Some(1)), ("\u{25A1} ", Some(2))]);
         assert!(text_of(&spans).contains("    \u{2611} passport"), "the nested box keeps its indent, before it");
         assert!(spans.iter().filter(|s| s.task.is_none()).all(|s| !s.text.contains('\u{25A1}')));
+    }
+
+    #[test]
+    fn a_numbered_list_counts_on_from_where_it_starts() {
+        assert_eq!(text_of(&parse("1. Land\n2. Check in")), "1. Land\n2. Check in");
+        // Counted, as Obsidian counts them, whatever each is numbered in the
+        // source, and written with a full stop either way.
+        assert_eq!(text_of(&parse("3. c\n1. d\n1. e")), "3. c\n4. d\n5. e");
+        assert_eq!(text_of(&parse("1) a\n1) b")), "1. a\n2. b");
+        // A list inside an item counts from its own start; bullets stay
+        // bullets.
+        assert_eq!(
+            text_of(&parse("1. a\n    1. x\n    2. y\n2. b\n    - z")),
+            "1. a\n    1. x\n    2. y\n2. b\n    \u{2022} z"
+        );
+        let spans = parse("9. i\n10. j");
+        let markers: Vec<&str> = spans.iter().filter(|s| s.marker).map(|s| s.text.as_str()).collect();
+        assert_eq!(markers, ["9. ", "10. "]);
+    }
+
+    #[test]
+    fn a_numbered_task_keeps_its_number_with_its_box_after_it() {
+        // As Obsidian shows one: the number, then the box, then the text.
+        let spans = parse("1. [ ] pack\n2. [x] book\n    1. [ ] seats");
+        assert_eq!(text_of(&spans), "1. \u{25A1} pack\n2. \u{2611} book\n    1. \u{25A1} seats");
+        let boxes: Vec<(&str, Option<u16>)> =
+            spans.iter().filter(|s| s.task.is_some()).map(|s| (s.text.as_str(), s.task)).collect();
+        assert_eq!(boxes, [("\u{25A1} ", Some(0)), ("\u{2611} ", Some(1)), ("\u{25A1} ", Some(2))]);
+        // The number and the box are the item's marker; a finished one's
+        // number is set back with its box and its text.
+        let at = |text: &str| spans.iter().find(|s| s.text == text).unwrap_or_else(|| panic!("no {text:?}"));
+        assert!(at("1. ").marker && at("2. ").marker && at("\u{2611} ").marker);
+        assert!(!at("1. ").muted && at("2. ").muted);
+        // And a click finds the box it drew.
+        assert_eq!(toggle_task("1. [ ] pack\n2. [x] book", 1).unwrap(), "1. [ ] pack\n2. [ ] book");
     }
 
     #[test]

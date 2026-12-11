@@ -939,10 +939,14 @@ impl Board<'_> {
                             .map(iced::font::Family::Name)
                             .unwrap_or(iced::font::Family::Monospace)
                     } else {
-                        self.theme
-                            .font_text
-                            .map(iced::font::Family::Name)
-                            .unwrap_or(iced::font::Family::Name(crate::platform::UI_FONT_NAME))
+                        let family = self.theme.font_text.unwrap_or(crate::platform::UI_FONT_NAME);
+                        // A list's numbers in tabular figures, as they were
+                        // laid out (`text_raster::shape_gutter`).
+                        iced::font::Family::Name(if run.marker {
+                            crate::text_raster::tabular_family(family)
+                        } else {
+                            family
+                        })
                     };
                     let mut piece = |text: &str, x: f32, color: Color| {
                         if text.is_empty() {

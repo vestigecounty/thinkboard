@@ -1474,6 +1474,26 @@ fn double_clicking_a_list_items_second_line_puts_the_caret_on_the_word_under_it(
 }
 
 #[test]
+fn double_clicking_after_a_number_the_source_doesnt_have_finds_the_word() {
+    // Drawn 1, 2, 3 from a list numbered 1, 1, 1: the "2." drawn isn't in
+    // the source there, and looked for, it turned up in the last item and
+    // took the words after it there too.
+    let list = "1. Land at the airport\n1. Check in at the flat\n1. Dinner at table 2. Fado after";
+    let mut app = app_with(vec![CanvasNode { width: 300.0, height: 200.0, ..text_node("a", list) }], Vec::new());
+    for (word, want) in [("Check", 1), ("Fado", 2)] {
+        let at = drawn_at(&app, 0, word);
+        send(&mut app, Message::StartEditing { index: 0, at: Some(at) });
+        let editing = app.editing.as_ref().expect("editing");
+        let position = editing.content.cursor().position;
+        let line = editing.content.line(position.line).expect("a line").text.into_owned();
+        assert_eq!(position.line, want, "{word}: caret on {line:?}");
+        let column = line.find(word).unwrap();
+        assert!((column..=column + 2).contains(&position.column), "{word}: column {} in {line:?}", position.column);
+        send(&mut app, Message::StopEditing);
+    }
+}
+
+#[test]
 fn find_scrolls_a_long_card_to_its_hit() {
     // The hit was counted and highlighted, and out of sight below the card's
     // edge, in the part of the card it hadn't scrolled to.

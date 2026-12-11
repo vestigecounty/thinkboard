@@ -45,7 +45,10 @@ real one — use it for any run that might write settings.
     global for a different reason: OpenType features come from the theme, so
     every run on screen wants the same set. `iced::Font` has nowhere to carry
     them, and `to_attributes` is the one place iced builds a `cosmic_text::Attrs`
-    — see **Font features** below. And `editor_lines`, the editor's last
+    — see **Font features** below. A run that wants one the rest don't — a
+    list's numbers, in tabular figures — carries it in its family's name,
+    after a NUL (`"Inter\0tnum"`, `text_raster::tabular_family`), which
+    `to_attributes` strips. And `editor_lines`, the editor's last
     layout in visual lines (held, shown, scrolled past), which the scroll
     fraction is worked out from: the fraction is 0 for content that fits
     however it's scrolled, so the tour's check that a card keeps up with its
@@ -236,6 +239,22 @@ items apart, and a loose one — a blank line between its items — stands them
 a blank line apart, as paragraphs are. Its item and the paragraph in it each
 ended a line, and stood them two apart, until an item that has ended its
 line already added none of its own (`markdown::line_breaks`).
+
+**A numbered list counts**, as Obsidian draws one: on from the number it
+starts at, whatever its items are numbered in the source (`1.` three times
+is 1, 2, 3), and with a full stop either way. Its boxes and text stand in
+one column after its numbers, so it lines up past 9: its longest numbers
+start at its edge, and a shorter one ends where the widest of those does.
+Its numbers are in tabular figures (`tnum`), every digit one width, as
+Obsidian's editor asks for them and a browser sets a list's markers, so
+1 to 9 end together too. In a font without them, a 1 is narrower than other
+digits, and right-justified one and all, by width, it stood in from the 2
+under it. A list runs on at its depth until text
+shallower than its items, or a bullet beside them. A numbered task keeps its
+number, its box after it, a piece of its own in the list's column. A drawn bullet, number or box isn't the
+source's, so tracing a click back to the source skips it
+(`TextRun::marker`): a drawn "2." looked for there turned up further down and
+took the words after it with it.
 
 ## Drawing inside a clip
 

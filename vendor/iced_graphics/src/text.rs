@@ -299,8 +299,21 @@ pub fn font_features_generation() -> u64 {
 
 /// Returns the attributes of the given [`Font`].
 pub fn to_attributes(font: Font) -> cosmic_text::Attrs<'static> {
+    // ThinkBoard patch: a family's name can carry features of its own after a
+    // NUL, comma-separated tags turned on over the set above —
+    // `"Inter\0tnum"` is Inter with tabular figures. [`Font`] has nowhere
+    // else to say one run wants a feature the rest of the text doesn't: a
+    // list's numbers, set in tabular figures so they line up as Obsidian's
+    // do. In the name, it's in a text cache key with it.
+    let (family, own) = match font.family {
+        font::Family::Name(name) => match name.split_once('\0') {
+            Some((name, own)) => (font::Family::Name(name), own),
+            None => (font.family, ""),
+        },
+        family => (family, ""),
+    };
     let attrs = cosmic_text::Attrs::new()
-        .family(to_family(font.family))
+        .family(to_family(family))
         .weight(to_weight(font.weight))
         .stretch(to_stretch(font.stretch))
         .style(to_style(font.style));
@@ -308,11 +321,16 @@ pub fn to_attributes(font: Font) -> cosmic_text::Attrs<'static> {
     // ThinkBoard patch: apply the features set above. Read on every shaped run,
     // so the lock is taken often but held for a clone of a handful of tags.
     let features = FONT_FEATURES.read().expect("font features");
-    if features.is_empty() {
+    if features.is_empty() && own.is_empty() {
         return attrs;
     }
+    let mut features = features.clone();
+    features.extend(own.split(',').filter_map(|tag| {
+        let tag: &[u8; 4] = tag.as_bytes().try_into().ok()?;
+        Some(cosmic_text::Feature { tag: cosmic_text::FeatureTag::new(tag), value: 1 })
+    }));
     cosmic_text::Attrs {
-        font_features: cosmic_text::FontFeatures { features: features.clone() },
+        font_features: cosmic_text::FontFeatures { features },
         ..attrs
     }
 }

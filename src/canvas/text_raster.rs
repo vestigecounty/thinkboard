@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use cosmic_text::{
     Align, Attrs, AttrsList, Buffer, BufferLine, Color as CosmicColor, Family, FontSystem,
-    Feature, FontFeatures, LineEnding, Metrics, Shaping, Style, SwashCache, Weight, Wrap,
+    Feature, FeatureTag, FontFeatures, LineEnding, Metrics, Shaping, Style, SwashCache, Weight, Wrap,
     fontdb,
 };
 use iced::Color;
@@ -574,6 +574,9 @@ pub fn run_advance(text: &str, run: &TextRun, theme: &Theme) -> f32 {
     if run.italic {
         attrs = attrs.style(Style::Italic);
     }
+    if run.marker {
+        attrs = tabular(attrs);
+    }
     with_raster(|raster| {
         let font_system = &mut raster.font_system;
         let mut buffer = Buffer::new(font_system, Metrics::new(run.size, run.size * LINE_HEIGHT));
@@ -1108,8 +1111,90 @@ fn flow_pieces(
             .collect()
     };
 
+    // Each line: blank, text in an item or in none, or an item's first line
+    // — its marker shaped, and where its text starts.
+    enum Line {
+        Blank,
+        Text(usize),
+        Item {
+            depth: usize,
+            body: usize,
+            /// Its bullet or number, the indent before it included, and how
+            /// wide that is.
+            lead: (f32, Buffer),
+            /// A task's box, likewise.
+            mark: Option<(f32, Buffer)>,
+            /// How many digits its number has: none for a bullet.
+            digits: usize,
+        },
+    }
+    let lines: Vec<(std::ops::Range<usize>, Line)> = lines
+        .into_iter()
+        .map(|line| {
+            let parts = slice(line.clone());
+            let Some((_, first)) = parts.first() else {
+                return (line, Line::Blank);
+            };
+            let depth = usize::from(span(first).list);
+            let marker: Vec<_> = parts.iter().take_while(|(_, attrs)| span(attrs).marker).cloned().collect();
+            if marker.is_empty() {
+                return (line, Line::Text(depth));
+            }
+            let body = line.start + marker.iter().map(|(text, _)| text.len()).sum::<usize>();
+            let (lead, mark): (Vec<_>, Vec<_>) = marker.into_iter().partition(|(_, attrs)| span(attrs).task.is_none());
+            let digits = lead.iter().map(|(text, _)| text.chars().filter(char::is_ascii_digit).count()).sum();
+            let lead = shape_gutter(font_system, lead, setting, theme);
+            let mark = (!mark.is_empty()).then(|| shape_gutter(font_system, mark, setting, theme));
+            (line, Line::Item { depth: depth.max(1), body, lead, mark, digits })
+        })
+        .collect();
+
+    // A numbered list's boxes and text stand in one column after its numbers,
+    // so it lines up past 9. Its longest numbers start at its edge, and a
+    // shorter one ends where the widest of those does, as Obsidian sets them.
+    // They're in tabular figures (`shape_gutter`), so 1 to 9 are one width;
+    // in a font without them, right-justified one and all, a 1, narrower than
+    // the other digits, stood in from the 2 under it. Which list each
+    // numbered item is in: one runs on at its depth until text shallower
+    // than its items, or a bullet beside them.
+    let mut list_of: Vec<Option<usize>> = vec![None; lines.len()];
+    let mut most: Vec<usize> = Vec::new();
+    let mut open: Vec<Option<usize>> = Vec::new();
+    for (i, (_, line)) in lines.iter().enumerate() {
+        match line {
+            Line::Blank => {}
+            Line::Text(depth) => open.truncate(depth + 1),
+            Line::Item { depth, digits, .. } => {
+                open.resize(depth + 1, None);
+                if *digits == 0 {
+                    open[*depth] = None;
+                    continue;
+                }
+                let list = *open[*depth].get_or_insert_with(|| {
+                    most.push(0);
+                    most.len() - 1
+                });
+                most[list] = most[list].max(*digits);
+                list_of[i] = Some(list);
+            }
+        }
+    }
+    // Where each list's longest numbers end, the furthest of them: its column.
+    let mut column = vec![0.0f32; most.len()];
+    for (i, (_, line)) in lines.iter().enumerate() {
+        if let (Line::Item { lead, digits, .. }, Some(list)) = (line, list_of[i])
+            && *digits == most[list]
+        {
+            column[list] = column[list].max(lead.0);
+        }
+    }
+    let stand_in = |i: usize, digits: usize, width: f32| match list_of[i] {
+        Some(list) if digits < most[list] => (column[list] - width).max(0.0),
+        _ => 0.0,
+    };
+
     // The runs of lines set at one left edge: each item's own, from the line
-    // its bullet starts, and each stretch of text in no list. A blank line
+    // its marker starts, and each stretch of text in no list. A blank line
     // goes with the lines before it.
     struct Run {
         text: std::ops::Range<usize>,
@@ -1118,40 +1203,39 @@ fn flow_pieces(
         /// Where its text starts.
         x: f32,
         list: bool,
-        /// Its item's bullet or box, indent and all.
-        gutter: Option<Buffer>,
+        /// Its item's marker, and where each part of it stands.
+        gutter: Vec<(f32, Buffer)>,
     }
     let mut runs: Vec<Run> = Vec::new();
     // Where the text of the last item at each depth starts; depth 0 is no
     // list.
     let mut hang = vec![0.0f32];
-    for line in lines {
-        let parts = slice(line.clone());
-        let Some((_, first)) = parts.first() else {
-            match runs.last_mut() {
+    for (i, (line, kind)) in lines.into_iter().enumerate() {
+        match kind {
+            Line::Blank => match runs.last_mut() {
                 Some(run) => (run.text.end, run.lines) = (line.end, run.lines + 1),
-                None => runs.push(Run { text: line, lines: 1, x: 0.0, list: false, gutter: None }),
+                None => runs.push(Run { text: line, lines: 1, x: 0.0, list: false, gutter: Vec::new() }),
+            },
+            Line::Text(depth) => {
+                let x = hang[depth.min(hang.len() - 1)];
+                hang.truncate(depth + 1);
+                match runs.last_mut() {
+                    Some(run) if run.x == x && run.list == (depth > 0) => (run.text.end, run.lines) = (line.end, run.lines + 1),
+                    _ => runs.push(Run { text: line, lines: 1, x, list: depth > 0, gutter: Vec::new() }),
+                }
             }
-            continue;
-        };
-        let depth = usize::from(span(first).list);
-        let marker: Vec<_> = parts.iter().take_while(|(_, attrs)| span(attrs).marker).cloned().collect();
-        if marker.is_empty() {
-            let x = hang[depth.min(hang.len() - 1)];
-            hang.truncate(depth + 1);
-            match runs.last_mut() {
-                Some(run) if run.x == x && run.list == (depth > 0) => (run.text.end, run.lines) = (line.end, run.lines + 1),
-                _ => runs.push(Run { text: line, lines: 1, x, list: depth > 0, gutter: None }),
+            Line::Item { depth, body, lead, mark, digits } => {
+                // A bullet at the list's edge, a number stood in as it's
+                // short of digits; a box after it, in its list's column.
+                let at = list_of[i].map_or(lead.0, |list| column[list]);
+                let x = at + mark.as_ref().map_or(0.0, |(width, _)| *width);
+                hang.resize(depth, x);
+                hang.push(x);
+                let mut gutter = vec![(stand_in(i, digits, lead.0), lead.1)];
+                gutter.extend(mark.map(|(_, buffer)| (at, buffer)));
+                runs.push(Run { text: body..line.end, lines: 1, x, list: true, gutter });
             }
-            continue;
         }
-        // An item's first line: its bullet at the list's edge, its text after.
-        let body = line.start + marker.iter().map(|(text, _)| text.len()).sum::<usize>();
-        let (step, gutter) = shape_gutter(font_system, marker, setting, theme);
-        let depth = depth.max(1);
-        hang.resize(depth, step);
-        hang.push(step);
-        runs.push(Run { text: body..line.end, lines: 1, x: step, list: true, gutter: Some(gutter) });
     }
 
     let mut pieces = Vec::new();
@@ -1160,13 +1244,16 @@ fn flow_pieces(
     for (i, run) in runs.into_iter().enumerate() {
         let wrap_px = (setting.wrap_px - run.x).max(1.0);
         let buffer = set_flow(font_system, spans, slice(run.text), wrap_px, setting, theme, setting.centered && !run.list);
-        if let Some(gutter) = run.gutter {
-            // On its text's baseline: the box can come from another face, and
-            // the text's first line can be a size larger.
-            let baseline = |buffer: &Buffer| buffer.layout_runs().next().filter(|run| !run.glyphs.is_empty()).map(|run| run.line_y);
-            let shift = baseline(&buffer).zip(baseline(&gutter)).map_or(0.0, |(text, bullet)| text - bullet);
-            width = width.max(buffer_extent(&gutter).0);
-            pieces.push(Piece { buffer: gutter, x: 0.0, y: height + shift, left: 0.0, gutter: true });
+        // Each part of its marker on its text's baseline: the box can come
+        // from another face, and the text's first line can be a size larger.
+        let baseline = |buffer: &Buffer| buffer.layout_runs().next().filter(|run| !run.glyphs.is_empty()).map(|run| run.line_y);
+        for (at, gutter) in run.gutter {
+            let Some(own) = baseline(&gutter) else {
+                continue;
+            };
+            let drop = baseline(&buffer).map_or(0.0, |text| text - own);
+            width = width.max(at + buffer_extent(&gutter).0);
+            pieces.push(Piece { buffer: gutter, x: at, y: height + drop, left: 0.0, gutter: true });
         }
         let (w, h) = buffer_extent(&buffer);
         // A blank line it ends on, which a buffer makes no line of — where one
@@ -1180,19 +1267,21 @@ fn flow_pieces(
     (pieces, (width, height))
 }
 
-/// A list item's bullet or box, laid out on a line of its own, and how far
-/// its item's text is set in: to just past its last glyph, the space after
-/// the bullet included, where the text started when the two were set on one
-/// line.
+/// Part of a list item's marker — its bullet or number, its box — laid out
+/// on a line of its own, and how wide it is: to just past its last glyph,
+/// the space after it included, where what follows it started when the two
+/// were set on one line. In tabular figures, a number's digits each as wide
+/// as the next, as Obsidian sets them.
 fn shape_gutter(font_system: &mut FontSystem, parts: Vec<(&str, Attrs<'static>)>, setting: Setting, theme: &Theme) -> (f32, Buffer) {
+    let parts: Vec<_> = parts.into_iter().map(|(text, attrs)| (text, tabular(attrs))).collect();
     let font_px = setting.font_px();
     let mut buffer = Buffer::new(font_system, Metrics::new(font_px, font_px * LINE_HEIGHT));
     buffer.set_size(font_system, None, None);
     buffer.set_wrap(font_system, Wrap::None);
     buffer.set_rich_text(font_system, parts, &base_attrs(theme), Shaping::Advanced, Some(Align::Left));
     buffer.shape_until_scroll(font_system, false);
-    let step = buffer.layout_runs().flat_map(|run| run.glyphs.iter()).map(|glyph| glyph.x + glyph.w).fold(0.0, f32::max);
-    (step, buffer)
+    let width = buffer.layout_runs().flat_map(|run| run.glyphs.iter()).map(|glyph| glyph.x + glyph.w).fold(0.0, f32::max);
+    (width, buffer)
 }
 
 /// The spans of a stretch of flowing text, each tagged with which it is —
@@ -1513,6 +1602,9 @@ pub struct TextRun {
     /// The task whose box this run is, which a click toggles
     /// (`markdown::Span::task`).
     pub task: Option<u16>,
+    /// Part of a list item's marker — its bullet, number or box — which
+    /// isn't written so in the source (`markdown::Span::marker`).
+    pub marker: bool,
     /// Inside a blockquote: its line gets a bar.
     pub quote: bool,
     /// The left edge of the block it's set in (logical px, like `x`): a
@@ -1757,6 +1849,7 @@ fn shape_markdown_logical(
                                 s.url.clone().map(Link::Url).or_else(|| s.note.clone().map(Link::Note))
                             }),
                             task: span.and_then(|s| s.task),
+                            marker: span.is_some_and(|s| s.marker),
                             quote: span.is_some_and(|s| s.quote),
                             left: offset_x + piece.left,
                             embed: span.map_or(0, |s| s.embed),
@@ -1853,6 +1946,31 @@ fn with_features<'a>(attrs: Attrs<'a>, features: &[Feature]) -> Attrs<'a> {
         return attrs;
     }
     attrs.font_features(FontFeatures { features: features.to_vec() })
+}
+
+/// Tabular figures: every digit as wide as every other, which is how a list's
+/// numbers are set — Obsidian's editor asks for them (`font-variant-numeric:
+/// tabular-nums`), and a browser sets a list's markers in them unasked. A
+/// font without them keeps its own figures, which `flow_pieces` lines up
+/// regardless.
+const TABULAR: Feature = Feature { tag: FeatureTag::new(b"tnum"), value: 1 };
+
+/// `attrs`, in tabular figures.
+fn tabular(mut attrs: Attrs<'static>) -> Attrs<'static> {
+    attrs.font_features.features.push(TABULAR);
+    attrs
+}
+
+/// The name iced draws a list's numbers in: `family`, in tabular figures.
+/// iced's `Font` has nowhere to carry a feature, so the vendored
+/// `iced_graphics` reads a run's own from its family's name, after a NUL
+/// (`text::to_attributes`). Drawn in the body's name, a number was shaped
+/// in proportional figures over the column laid out for tabular ones.
+pub fn tabular_family(family: &'static str) -> &'static str {
+    // Asked for every number on screen, every frame: looked up, not built.
+    static NAMES: Mutex<Option<HashMap<&'static str, &'static str>>> = Mutex::new(None);
+    let mut names = NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    names.get_or_insert_with(HashMap::new).entry(family).or_insert_with(|| Box::leak(format!("{family}\0tnum").into_boxed_str()))
 }
 
 /// cosmic-text attributes for one Markdown span, colored from the theme.
@@ -2183,6 +2301,62 @@ mod measure_tests {
     }
 
     #[test]
+    fn a_numbered_lists_text_lines_up_past_nine() {
+        // Its text stands in one column past its widest number, so "9." and
+        // "10." start their text at one x; wrapped, a line starts there too.
+        warm_up();
+        let theme = Theme::default();
+        let text = "8. Land\n9. Check in, then walk down the Avenida to the river\n10. Dinner\n\nThen\n\n1. one\n2. two";
+        let wrap = card_text_wrap(260.0);
+        let runs = with_layout(text.into(), 260.0, 400.0, wrap, 17.0, theme, false, |layout| layout.runs.clone());
+        let at = |text: &str| {
+            runs.iter()
+                .find(|run| run.text.starts_with(text))
+                .unwrap_or_else(|| panic!("no run {text:?} in {:?}", runs.iter().map(|run| &run.text).collect::<Vec<_>>()))
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+        let column = at("Land").x;
+        assert!(near(at("Check").x, column) && near(at("Dinner").x, column), "one column");
+        // "8." and "9." stand in from "10.", and end where it does.
+        let end = |run: &TextRun| run.x + run.width;
+        assert!(near(end(at("8.")), end(at("10."))) && near(end(at("9.")), end(at("10."))));
+        assert!(at("9.").x > at("10.").x + 5.0, "{} {}", at("9.").x, at("10.").x);
+        assert!(at("8.").marker);
+        let wrapped = runs.iter().find(|run| run.y > at("Check").y + 1.0 && run.y < at("Dinner").y - 1.0).expect("it wraps");
+        assert!(near(wrapped.x, column), "wrapped under its text");
+        // A list of its own, after text, has a column of its own — and a 1
+        // stands where the 2 does, not in from it, and in tabular figures is
+        // as wide: their full stops line up.
+        assert!(at("one").x < column && near(at("one").x, at("two").x));
+        let numbers: Vec<&TextRun> = runs.iter().filter(|run| run.text == "1. " || run.text == "2. ").collect();
+        assert!(near(numbers[0].x, numbers[1].x), "{:?}", numbers.iter().map(|run| run.x).collect::<Vec<_>>());
+        assert!(near(end(numbers[0]), end(numbers[1])), "{} {}", end(numbers[0]), end(numbers[1]));
+    }
+
+    #[test]
+    fn a_lists_numbers_are_drawn_live_in_tabular_figures() {
+        // iced reads a run's own features from its family's name, after a NUL.
+        assert_eq!(tabular_family("Inter"), "Inter\0tnum");
+        assert!(std::ptr::eq(tabular_family("Inter"), tabular_family("Inter")), "looked up, not built again");
+    }
+
+    #[test]
+    fn a_numbered_task_has_its_box_after_its_number() {
+        warm_up();
+        let theme = Theme::default();
+        let text = "1. [ ] Pack the adapter, and the spare cable for the camera\n2. [x] Book";
+        let wrap = card_text_wrap(260.0);
+        let runs = with_layout(text.into(), 260.0, 400.0, wrap, 17.0, theme, false, |layout| layout.runs.clone());
+        let at = |text: &str| runs.iter().find(|run| run.text.starts_with(text)).unwrap_or_else(|| panic!("no run {text:?}"));
+        let boxes: Vec<&TextRun> = runs.iter().filter(|run| run.task.is_some()).collect();
+        assert_eq!(boxes.len(), 2);
+        assert!(boxes[0].x > at("1.").x + 5.0 && boxes[0].x < at("Pack").x, "number, box, text");
+        assert!((boxes[0].x - boxes[1].x).abs() < 0.5 && (at("Pack").x - at("Book").x).abs() < 0.5);
+        let wrapped = runs.iter().find(|run| run.y > at("Pack").y + 1.0 && run.y < at("Book").y - 1.0).expect("it wraps");
+        assert!((wrapped.x - at("Pack").x).abs() < 0.5, "wrapped under its text, past the box");
+    }
+
+    #[test]
     fn a_list_in_a_quote_has_its_bar_at_the_quotes_edge() {
         // Its text is set in, and the bar stands left of the block, not of
         // the item's text.
@@ -2471,6 +2645,7 @@ mod measure_tests {
             mono: false,
             link: None,
             task: None,
+            marker: false,
             quote: false,
             left: 0.0,
             embed: 0,
