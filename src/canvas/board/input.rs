@@ -212,6 +212,11 @@ pub struct Interaction {
     /// ringed as it's hovered (`Board::draw_box_hover`).
     pub(super) box_hover: Option<BoxHover>,
     pub(super) box_left: Option<BoxHover>,
+    /// The topic cells' borders fading in or out (`Board::draw_cells`), and
+    /// the zoom last seen and when it last changed, which shows them a while.
+    pub(super) cells: super::cells::CellsFade,
+    pub(super) zoom_seen: f32,
+    pub(super) zoomed_at: Option<Instant>,
 }
 
 /// A scroll under way: a wheel's notches or a trackpad's swipe, with its
@@ -466,8 +471,10 @@ impl Board<'_> {
             );
         }
 
-        // In cluster mode, a press on a cluster card drags it;
-        // otherwise it acts as a background click (dismiss).
+        // In cluster mode, a press on a cluster card selects it, as a press
+        // on a card does, and drags it — with the rest of the selection, if
+        // it's in it; on empty space it starts a marquee that selects whole
+        // clusters, and released unmoved is a background click (dismiss).
         if self.show_clusters() {
             let world = self.camera.to_world(position);
             if let Some((cluster, anchor)) = self
@@ -480,10 +487,21 @@ impl Board<'_> {
                     anchor,
                     grab: world - Point::new(at.x, at.y),
                 };
-                return Some(
-                    canvas::Action::publish(Message::CancelInertia).and_capture(),
-                );
+                let message = if self.cluster_selected(cluster) {
+                    Message::CancelInertia
+                } else {
+                    let mut selection = if state.modifiers.command() { self.selected.to_vec() } else { Vec::new() };
+                    for index in self.clusters_selection(&[cluster]) {
+                        if !selection.contains(&index) {
+                            selection.push(index);
+                        }
+                    }
+                    Message::SelectNodes(selection)
+                };
+                return Some(canvas::Action::publish(message).and_capture());
             }
+            let base = if state.modifiers.command() { self.selected.to_vec() } else { Vec::new() };
+            state.marquee = Some(Marquee { start: position, current: position, base });
             state.background_press = Some(position);
             return Some(canvas::Action::publish(Message::CancelInertia));
         }
@@ -860,7 +878,17 @@ impl Board<'_> {
             marquee.current = position;
             let rect = rect_from_points(marquee.start, position);
             let mut selection = marquee.base.clone();
-            for index in self.nodes_in_rect(rect) {
+            // Zoomed out to the clusters, whole clusters: half of one is
+            // never what's meant at that zoom.
+            let caught = if self.show_clusters() {
+                let clusters: Vec<usize> = (0..self.clusters.len())
+                    .filter(|&c| rect.intersects(&self.camera.rect_to_screen(self.clusters[c].bounds)))
+                    .collect();
+                self.clusters_selection(&clusters)
+            } else {
+                self.nodes_in_rect(rect)
+            };
+            for index in caught {
                 if !selection.contains(&index) {
                     selection.push(index);
                 }

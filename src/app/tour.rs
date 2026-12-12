@@ -1312,6 +1312,165 @@ fn sample_board(_: &ColorTheme) -> CanvasDocument {
     CanvasDocument { nodes, edges, extra: serde_json::Map::new() }
 }
 
+/// A board grown as one is by hand: each topic put in an empty spot beside
+/// one already there, so topics stand shoulder to shoulder with uneven gaps
+/// and holes further out, and a few cards left on their own beside a topic.
+/// Made up, and the same every run.
+fn sprawling_board(_: &ColorTheme) -> CanvasDocument {
+    use thinkboard_core::fixtures::{edge, node};
+    const TOPICS: &[(&str, &[&str])] = &[
+        ("# Trip to Porto", &["Flights — Thu evening", "Stay near **Ribeira**", "Port tasting at the lodges", "Day trip up the Douro", "Budget ~€700"]),
+        ("# Garden", &["Seed potatoes in March", "Fix the gate", "Compost bin", "Ask about the pear tree"]),
+        ("# Reading list", &["*The Overstory*", "*Piranesi*", "*Thinking in Systems*", "Poetry: Mary Oliver"]),
+        ("# Q1 plan", &["Ship the importer", "Hire a designer", "Offsite in March", "Retire the old API"]),
+        ("# Kitchen", &["Quotes from 3 builders", "Tiles — terracotta?", "New extractor fan"]),
+        ("# Learning Spanish", &["Daily app streak", "Podcast on the commute", "Conversation class Tue", "Read *El Principito*"]),
+        ("# Birthday party", &["Guest list (~20)", "Cake: lemon", "Playlist", "Back garden if dry"]),
+        ("# Running", &["5k under 25 min", "Long run Sundays", "New shoes"]),
+        ("# Home network", &["Mesh Wi-Fi in the attic", "Label the switch ports", "Backups to the NAS", "Guest network"]),
+        ("# Novel", &["Outline act two", "The lighthouse keeper's letters", "Rename the sister", "Draft chapter 4", "Ask Jo to read 1–3"]),
+        ("# Photo backup", &["Export last year from the phone", "Dedupe", "Second copy offsite"]),
+        ("# Moving", &["Notice to the landlord", "Boxes", "Change of address", "Book the van", "Meter readings"]),
+        ("# Board game night", &["*Wingspan*", "Snacks", "Invite the neighbors"]),
+        ("# Taxes", &["Income statements", "Receipts folder", "Pension contributions", "Deadline in April"]),
+        ("# Bike", &["New chain", "True the back wheel", "Lights"]),
+        ("# Podcast ideas", &["Interview format?", "Episode 1: why boards", "Borrow a mic"]),
+        ("# Recipes to try", &["Shakshuka", "Dal", "Focaccia", "Miso eggplant"]),
+        ("# Interview prep", &["Research the team", "Stories for the usual questions", "Questions to ask", "Salary range"]),
+        ("# Car", &["Inspection due in May", "Winter tires", "Wipers"]),
+        ("# Statistics course", &["Bayes refresher", "Exercises, chapter 3", "Lecture on priors", "Notes into flashcards"]),
+        ("# Ana & Tom's wedding", &["RSVP", "Suit", "Gift list", "Train times"]),
+        ("# Side project", &["Landing page", "Waitlist form", "Pricing ideas", "Talk to 5 users", "Domain"]),
+    ];
+    const STRAYS: &[&str] = &[
+        "Call the bank", "Buy stamps", "Weekly review on Fridays?", "Return the library books",
+        "That podcast Sam mentioned", "Password manager", "Book the dentist", "Gift for Sam",
+    ];
+    // xorshift, seeded: the same board every run.
+    let mut seed: u64 = 0x5eed_cafe;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 40) as f32 / (1u64 << 24) as f32
+    };
+    let card = |id: String, text: String, x: f32, y: f32, w: f32, h: f32| CanvasNode {
+        text: Some(text),
+        x,
+        y,
+        width: w,
+        height: h,
+        ..node(&id)
+    };
+    type Bounds = (f32, f32, f32, f32);
+    let clear = |placed: &[Bounds], (x, y, w, h): Bounds| {
+        // Further apart than semantic zoom groups, so each is a topic of its own.
+        placed.iter().all(|&(px, py, pw, ph)| x + w + 130.0 < px || px + pw + 130.0 < x || y + h + 130.0 < py || py + ph + 130.0 < y)
+    };
+    let (mut nodes, mut edges) = (Vec::new(), Vec::new());
+    let mut placed: Vec<Bounds> = Vec::new();
+    for (t, (title, items)) in TOPICS.iter().enumerate() {
+        // Each topic laid out at the origin, in one of four shapes.
+        let mut topic: Vec<CanvasNode> = Vec::new();
+        let mut links: Vec<(String, String)> = Vec::new();
+        let id = |i: usize| format!("t{t}n{i}");
+        match t % 4 {
+            // A card and what it leads to.
+            0 => {
+                let tall = items.len() as f32 * 100.0;
+                topic.push(card(id(0), (*title).to_owned(), 0.0, tall / 2.0 - 60.0, 240.0, 80.0));
+                for (i, item) in items.iter().enumerate() {
+                    topic.push(card(id(i + 1), (*item).to_owned(), 340.0, i as f32 * 100.0, 260.0, 70.0));
+                    links.push((id(0), id(i + 1)));
+                }
+            }
+            // A chain.
+            1 => {
+                topic.push(card(id(0), (*title).to_owned(), 0.0, 0.0, 220.0, 80.0));
+                for (i, item) in items.iter().enumerate() {
+                    topic.push(card(id(i + 1), (*item).to_owned(), (i + 1) as f32 * 300.0, 0.0, 220.0, 80.0));
+                    links.push((id(i), id(i + 1)));
+                }
+            }
+            // One card, a list.
+            2 => {
+                let list: Vec<String> = items.iter().map(|item| format!("- {item}")).collect();
+                let text = format!("{title}\n\n{}", list.join("\n"));
+                topic.push(card(id(0), text, 0.0, 0.0, 300.0, 90.0 + items.len() as f32 * 30.0));
+            }
+            // Notes side by side, unlinked.
+            _ => {
+                topic.push(card(id(0), (*title).to_owned(), 0.0, 0.0, 260.0, 80.0));
+                for (i, item) in items.iter().enumerate() {
+                    let (col, row) = ((i + 1) % 2, i.div_ceil(2));
+                    topic.push(card(id(i + 1), (*item).to_owned(), col as f32 * 290.0, row as f32 * 110.0, 260.0, 80.0));
+                }
+            }
+        }
+        let w = topic.iter().map(|n| n.x + n.width).fold(0.0, f32::max);
+        let h = topic.iter().map(|n| n.y + n.height).fold(0.0, f32::max);
+        // Beside one of the last few topics, wherever there's room.
+        let mut at = (0.0, 0.0);
+        if !placed.is_empty() {
+            let mut gap = 140.0;
+            'room: loop {
+                for _ in 0..40 {
+                    let recent = placed.len().saturating_sub(5);
+                    let a = placed[recent + ((random() * (placed.len() - recent) as f32) as usize).min(placed.len() - recent - 1)];
+                    let g = gap + random() * 220.0;
+                    let candidate = match (random() * 4.0) as u32 {
+                        0 => (a.0 + a.2 + g, a.1 + (random() - 0.3) * a.3),
+                        1 => (a.0 + (random() - 0.3) * a.2, a.1 + a.3 + g),
+                        2 => (a.0 - w - g, a.1 + (random() - 0.3) * a.3),
+                        _ => (a.0 + (random() - 0.3) * a.2, a.1 - h - g),
+                    };
+                    if clear(&placed, (candidate.0, candidate.1, w, h)) {
+                        at = candidate;
+                        break 'room;
+                    }
+                }
+                gap += 100.0;
+            }
+        }
+        let at = (at.0.round(), at.1.round());
+        placed.push((at.0, at.1, w, h));
+        for mut n in topic {
+            n.x += at.0;
+            n.y += at.1;
+            nodes.push(n);
+        }
+        edges.extend(links.iter().map(|(from, to)| edge(from, to)));
+        // One topic in a frame.
+        if t == 4 {
+            let mut frame = CanvasNode { x: at.0 - 24.0, y: at.1 - 44.0, width: w + 48.0, height: h + 68.0, ..node("frame") };
+            frame.kind = "group".to_owned();
+            frame.text = None;
+            frame.extra.insert("label".to_owned(), serde_json::Value::String("Home".to_owned()));
+            nodes.push(frame);
+        }
+    }
+    // Cards left on their own, just apart from a topic.
+    for (i, text) in STRAYS.iter().enumerate() {
+        let (w, h) = (220.0, 70.0);
+        for _ in 0..200 {
+            let a = placed[((random() * placed.len() as f32) as usize).min(placed.len() - 1)];
+            let g = 135.0 + random() * 90.0;
+            let candidate = if random() < 0.5 {
+                (a.0 + a.2 + g, a.1 + random() * a.3)
+            } else {
+                (a.0 + random() * a.2, a.1 + a.3 + g)
+            };
+            let candidate = (candidate.0.round(), candidate.1.round(), w, h);
+            if clear(&placed, candidate) {
+                placed.push(candidate);
+                nodes.push(card(format!("s{i}"), (*text).to_owned(), candidate.0, candidate.1, w, h));
+                break;
+            }
+        }
+    }
+    CanvasDocument { nodes, edges, extra: serde_json::Map::new() }
+}
+
 /// One board with a bit of everything a theme colours: heading, bold,
 /// italic, code (inline and a block), a link, a list with tasks, a quote, a
 /// labelled link between cards, every card colour, and a named frame.
@@ -4719,6 +4878,167 @@ impl Recording {
     }
 }
 
+/// Topic cells (`core::cells`), a prototype: a board grown by hand, its vacant
+/// cells shown zoomed out, one hovered, a topic started there with a
+/// double-click, the topics tidied into cells, and one started from the
+/// palette. The board is written beside the shots too, as a file to try it
+/// on (`sprawling.canvas`).
+fn topic_cells() {
+    let mut tour = Tour::new("topic_cells", first_launch(sprawling_board));
+    let json = sprawling_board(&tour.app.theme).to_canvas_json().expect("the board as a file");
+    std::fs::write(tour.out.join("sprawling.canvas"), json).expect("the board's file");
+    tour.shot("sprawling");
+    tour.palette("cluster grid");
+    tour.shot("cells-on");
+    // The vacant cell nearest the middle of the view, right-clicked off its
+    // middle.
+    let grid = tour.app.config.topic_grid().expect("topic cells on");
+    let claimed = thinkboard_core::cells::topics(&tour.app.nodes, &tour.app.edges).claimed(&tour.app.nodes);
+    let middle = tour.app.camera.to_world(Point::ORIGIN + tour.app.camera.center());
+    let (x, y) = grid.center(grid.nearest_vacant((middle.x, middle.y), &grid.taken(&claimed)));
+    tour.right_click(tour.app.camera.to_screen(Point::new(x + 400.0, y - 200.0)));
+    tour.shot("the-menu-in-a-vacant-cell");
+    tour.click_label("Add card");
+    tour.type_text("# Topic cells\n\nStarted in the middle of its cell");
+    tour.named(key::Named::Escape);
+    tour.chord(Modifiers::COMMAND, "0");
+    tour.shot("a-topic-started");
+    // A topic dragged: the cells' borders show while it's held.
+    let grip = tour.app.camera.to_screen(tour.app.clusters.list.first().expect("a topic").bounds.center());
+    tour.move_to(grip);
+    tour.press(mouse::Button::Left);
+    tour.move_to(grip + Vector::new(60.0, 30.0));
+    tour.move_to(grip + Vector::new(160.0, 90.0));
+    // The borders fade in, and out after the drop: a frame starts each, and
+    // the time passes.
+    tour.redraw();
+    tour.wait(Duration::from_millis(700));
+    tour.shot("a-topic-dragged");
+    tour.release(mouse::Button::Left);
+    tour.redraw();
+    tour.wait(Duration::from_millis(1200));
+    tour.shot("a-topic-dropped");
+    // A marquee over the clusters selects them whole, ringed.
+    tour.move_to(Point::new(20.0, 20.0));
+    tour.press(mouse::Button::Left);
+    tour.move_to(Point::new(300.0, 200.0));
+    tour.move_to(Point::new(760.0, 470.0));
+    tour.shot("a-marquee-over-clusters");
+    tour.release(mouse::Button::Left);
+    tour.shot("clusters-selected");
+    // One of them dragged takes the rest.
+    let selected: std::collections::HashSet<usize> = tour.app.selected.iter().copied().collect();
+    let grip = tour
+        .app
+        .clusters
+        .list
+        .iter()
+        .find(|c| !c.members.is_empty() && c.members.iter().all(|m| selected.contains(m)))
+        .map(|c| tour.app.camera.to_screen(c.bounds.center()))
+        .expect("a selected cluster");
+    tour.move_to(grip);
+    tour.press(mouse::Button::Left);
+    tour.move_to(grip + Vector::new(40.0, 40.0));
+    tour.move_to(grip + Vector::new(120.0, 90.0));
+    tour.shot("selected-clusters-dragged");
+    tour.release(mouse::Button::Left);
+    // Tidied, the selected ones only.
+    tour.right_click(Point::new(60.0, 860.0));
+    tour.shot("the-menu-with-a-selection");
+    tour.click_label("Tidy selected clusters");
+    tour.redraw();
+    tour.wait(Duration::from_millis(2500));
+    tour.shot("selected-clusters-tidied");
+    // And gathered, all of them, toward a point right-clicked.
+    tour.named(key::Named::Escape);
+    tour.send(Message::SelectNode(None));
+    tour.chord(Modifiers::COMMAND, "0");
+    tour.right_click(Point::new(720.0, 450.0));
+    tour.shot("the-menu-to-gather");
+    tour.click_label("Gather clusters");
+    tour.redraw();
+    tour.wait(Duration::from_millis(2500));
+    tour.chord(Modifiers::COMMAND, "0");
+    tour.shot("gathered");
+    // Tidied: the borders flash in, hold through the tidy, and fade.
+    let mut flash = tour.strip("tidy-flash", Rectangle::new(Point::ORIGIN, VIEWPORT));
+    let start = Instant::now();
+    tour.send(Message::TidyTopics);
+    for at in [200u64, 700, 1300, 2000, 2600] {
+        std::thread::sleep((start + Duration::from_millis(at)).saturating_duration_since(Instant::now()));
+        tour.pump();
+        tour.send(Message::Tick(Instant::now()));
+        tour.redraw();
+        tour.frame(&mut flash, &format!("+{at} ms"));
+    }
+    tour.save(flash, 3);
+    tour.chord(Modifiers::COMMAND, "0");
+    tour.redraw();
+    tour.wait(Duration::from_millis(1800));
+    tour.shot("tidied");
+    // Zoomed out a step — from a step in, as fitted it's as far out as it
+    // goes: the borders come up as it zooms, and go a moment after it stops.
+    tour.wheel(Point::new(720.0, 450.0), 2.0);
+    tour.redraw();
+    tour.wait(Duration::from_millis(2000));
+    tour.redraw();
+    tour.wait(Duration::from_millis(100));
+    tour.wheel(Point::new(720.0, 450.0), -1.0);
+    tour.redraw();
+    tour.wait(Duration::from_millis(150));
+    tour.shot("zooming-out");
+    tour.redraw();
+    tour.wait(Duration::from_millis(1800));
+    tour.redraw();
+    tour.shot("a-moment-after");
+    tour.chord(Modifiers::COMMAND, "0");
+    // Closer, where the cards are drawn rather than their topics, and the
+    // cells still are.
+    tour.app.camera.zoom_around(Point::new(720.0, 300.0), 0.5);
+    tour.app.cache.clear();
+    tour.shot("tidied-closer");
+    tour.chord(Modifiers::COMMAND, "0");
+    // Undone, the board as it was, a step each for the tidy and the drag.
+    tour.chord(Modifiers::COMMAND, "z");
+    tour.chord(Modifiers::COMMAND, "z");
+    tour.shot("tidying-undone");
+    // The setting's sketch: clusters as they were left, then tidied — at
+    // each cell size, since the sketch tidies at the size chosen.
+    tour.send(Message::OpenSettingsAt(settings::Field::TopicCells));
+    tour.shot("the-setting");
+    tour.wait(Duration::from_millis(2600));
+    tour.shot("the-setting-tidied");
+    tour.click_label("Large");
+    tour.wait(Duration::from_millis(2600));
+    tour.shot("the-setting-large");
+    tour.click_label("Small");
+    tour.wait(Duration::from_millis(2600));
+    tour.shot("the-setting-small");
+    // Another row selected: the sketch holds still, tidied.
+    tour.click_label("Layout direction");
+    tour.shot("the-setting-unselected");
+    tour.click_label("Large");
+    tour.click_label("Layout direction");
+    tour.shot("the-setting-large-still");
+    // Back to the middle size, and the board's joints as it zooms out.
+    tour.click_label("Medium");
+    tour.click_label("Layout direction");
+    tour.named(key::Named::Escape);
+    tour.palette("tidy clusters");
+    tour.redraw();
+    tour.wait(Duration::from_millis(3000));
+    tour.chord(Modifiers::COMMAND, "0");
+    tour.wheel(Point::new(720.0, 450.0), 2.0);
+    tour.redraw();
+    tour.wait(Duration::from_millis(2000));
+    tour.redraw();
+    tour.wait(Duration::from_millis(100));
+    tour.wheel(Point::new(720.0, 450.0), -1.0);
+    tour.redraw();
+    tour.wait(Duration::from_millis(150));
+    tour.shot("joints-zooming-out");
+}
+
 const SCENES: &[(&str, fn())] = &[
     ("first_run", first_run),
     ("build_a_board", build_a_board),
@@ -4747,6 +5067,7 @@ const SCENES: &[(&str, fn())] = &[
     ("card_kinds", card_kinds),
     ("photos", photos),
     ("arranging", arranging),
+    ("topic_cells", topic_cells),
     ("laying_out_a_trip", laying_out_a_trip),
     ("laying_out_a_group", laying_out_a_group),
     ("ai_setup", ai_setup),

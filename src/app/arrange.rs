@@ -32,6 +32,10 @@ const GROUP_HEAD_PAD: f32 = 44.0;
 pub(super) struct LayoutAnim {
     pub(super) started: Instant,
     pub(super) moves: Vec<Move>,
+    /// Semantic zoom's clusters moving with their cards, by their index in
+    /// `Clusters::list` and their bounds' corner: a tidy moves each whole, so
+    /// zoomed out it can be watched rather than jump once it's regrouped.
+    pub(super) clusters: Vec<Move>,
 }
 
 /// One node's part in a layout animation: `(node_index, from, to)`, its
@@ -684,6 +688,7 @@ impl App {
         self.layout_anim = Some(LayoutAnim {
             started: Instant::now(),
             moves: anims,
+            clusters: Vec::new(),
         });
         self.mark_dirty();
         self.cache.clear();
@@ -890,6 +895,7 @@ impl App {
         self.layout_anim = Some(LayoutAnim {
             started: Instant::now(),
             moves: anims,
+            clusters: Vec::new(),
         });
         self.mark_dirty();
         self.cache.clear();

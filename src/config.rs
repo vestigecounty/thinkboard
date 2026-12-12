@@ -18,6 +18,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// The topic cell sizes the settings offer, as (key, label, width): half
+/// and twice the middle one, far enough apart to tell from each other.
+pub const TOPIC_CELL_SIZES: [(&str, &str, f32); 3] =
+    [("small", "Small", 1600.0), ("medium", "Medium", 3200.0), ("large", "Large", 6400.0)];
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -239,6 +244,15 @@ pub struct Config {
     /// Grid spacing / snap distance in world px: a node's position rounds to the
     /// nearest multiple of this. Also the spacing of the revealed snap dots.
     pub snap_grid_size: f32,
+    /// Whether the board has the cluster grid (`core::cells`): large hexagons
+    /// a cluster each, their joints shown once zoomed out, a card added from
+    /// the menu in a vacant one starting in its middle, and "Tidy clusters"
+    /// moving clusters into them. A prototype.
+    pub cluster_grid: bool,
+    /// A grid cell's width, side to side, in world units: a regular
+    /// hexagon, as tall as that over cos 30°. The form offers three sizes
+    /// ([`TOPIC_CELL_SIZES`]); any other is this file's to set.
+    pub cluster_cell_width: f32,
 
     // --- AI ---
     /// OpenAI-compatible API base URL (e.g. LM Studio's local server). The
@@ -346,6 +360,8 @@ impl Default for Config {
             pan_on_fractional_scroll: true,
             snap_to_grid: false,
             snap_grid_size: 20.0,
+            cluster_grid: false,
+            cluster_cell_width: 3200.0,
 
             ai_url: String::new(), // "Off" by default — no endpoint, private
 
@@ -703,6 +719,17 @@ impl Config {
     /// holding every dismissal back by the double-click window to find out
     /// would make the Dashboard-style click feel late. So the two are
     /// exclusive, and the setting waits on the other one being off.
+    /// Which of [`TOPIC_CELL_SIZES`] the topic cells are, by its key; empty
+    /// for a width set by hand in the file.
+    pub fn topic_cell_size(&self) -> &'static str {
+        TOPIC_CELL_SIZES.iter().find(|&&(_, _, width)| width == self.cluster_cell_width).map_or("", |&(key, _, _)| key)
+    }
+
+    /// The topic cells' grid, while they're on.
+    pub fn topic_grid(&self) -> Option<thinkboard_core::cells::Cells> {
+        self.cluster_grid.then(|| thinkboard_core::cells::Cells::new(self.cluster_cell_width))
+    }
+
     pub fn double_click_adds_card(&self, overlay: bool) -> bool {
         self.double_click_adds_card && !self.click_dismisses(overlay)
     }
@@ -752,6 +779,8 @@ impl Config {
         self.layout_rank_gap = self.layout_rank_gap.max(0.0);
         self.layout_card_gap = self.layout_card_gap.max(0.0);
         self.snap_grid_size = self.snap_grid_size.clamp(2.0, 500.0);
+        // Room for a card at least, and few enough to draw zoomed out.
+        self.cluster_cell_width = self.cluster_cell_width.clamp(400.0, 20_000.0);
         // A floor, as for coloured cards, so a link can't be hidden by accident.
         self.link_opacity = self.link_opacity.clamp(0.1, 1.0);
         // Enough for a photo on screen at a size worth looking at.

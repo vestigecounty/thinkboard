@@ -67,6 +67,33 @@ pub fn cluster_opacity(zoom: f32) -> f32 {
 }
 
 impl Board<'_> {
+    /// Whether a cluster is selected: every card of it is.
+    pub(super) fn cluster_selected(&self, index: usize) -> bool {
+        self.clusters.get(index).is_some_and(|cluster| {
+            !cluster.members.is_empty() && cluster.members.iter().all(|m| self.selected.contains(m))
+        })
+    }
+
+    /// What selecting these clusters selects: their cards, and each frame
+    /// round cards of theirs alone — as dragging them carries it.
+    pub(super) fn clusters_selection(&self, clusters: &[usize]) -> Vec<usize> {
+        let mut cards: Vec<usize> = clusters.iter().flat_map(|&c| self.clusters[c].members.iter().copied()).collect();
+        cards.sort_unstable();
+        cards.dedup();
+        let frames: Vec<usize> = (0..self.nodes.len())
+            .filter(|&f| self.nodes[f].is_group())
+            .filter(|&f| {
+                let inside: Vec<usize> = crate::model::enclosed_by(self.nodes, f)
+                    .into_iter()
+                    .filter(|&i| !self.nodes[i].is_group())
+                    .collect();
+                !inside.is_empty() && inside.iter().all(|i| cards.binary_search(i).is_ok())
+            })
+            .collect();
+        cards.extend(frames);
+        cards
+    }
+
     /// Topmost cluster whose box contains the given world point.
     pub(super) fn cluster_at(&self, world: Point) -> Option<usize> {
         self.clusters
@@ -103,9 +130,11 @@ impl Board<'_> {
         let alpha = self.cluster_layer_alpha();
         let zoom = self.camera.zoom;
 
+        let chosen: HashSet<usize> = self.selected.iter().copied().collect();
         for (index, cluster) in self.clusters.iter().enumerate() {
             let rect = self.camera.rect_to_screen(cluster.bounds);
             let card = rounded_path(rect, self.frame_radius());
+            let selected = !cluster.members.is_empty() && cluster.members.iter().all(|m| chosen.contains(m));
 
             let fill = self.theme.card_fill;
             frame.fill(&card, Color { a: fill.a * alpha, ..fill });
@@ -146,6 +175,16 @@ impl Board<'_> {
                     .with_color(Color { a: CARD_BORDER.a * alpha, ..CARD_BORDER })
                     .with_width((0.75 * zoom).max(0.5)),
             );
+            // Selected, ringed in the accent, as a selected card is — its
+            // cards aren't drawn at this zoom to show it.
+            if selected {
+                let ring = Rectangle::new(rect.position() - Vector::new(2.0, 2.0), Size::new(rect.width + 4.0, rect.height + 4.0));
+                let accent = self.theme.accent;
+                frame.stroke(
+                    &rounded_path(ring, self.frame_radius() + 2.0),
+                    Stroke::default().with_color(Color { a: alpha, ..accent }).with_width(2.0),
+                );
+            }
         }
     }
 

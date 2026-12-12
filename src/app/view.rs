@@ -192,6 +192,7 @@ impl App {
             switching: self.visits.strip.is_some(),
             context_menu: self.context_menu.is_some(),
             show_fps: self.show_fps,
+            cells_flash: self.cells_flash_held(std::time::Instant::now()),
             spawning: &self.spawning,
             text_snapshots: &self.rasters.text,
             staging_snapshots: &self.rasters.staging,
@@ -504,18 +505,34 @@ impl App {
         };
 
         let content: Element<Message> = match menu.kind {
-            ContextMenuKind::Canvas { world } => column![
-                item(None, "Add card", Message::CreateNode { world }),
-                sep(),
-                item(Some(self.config.auto_layout), "Auto-layout", Message::ToggleAutoLayout),
-                sep(),
-                item(Some(self.config.snap_to_grid), "Snap to grid", Message::ToggleSnap),
-                sep(),
-                item(None, "Paste", Message::Paste { world }),
-            ]
-            .width(Length::Fixed(200.0))
-            .spacing(4)
-            .into(),
+            ContextMenuKind::Canvas { world } => {
+                // In a vacant cell of the cluster grid, the card starts in its
+                // middle.
+                let mut items = column![item(None, "Add card", Message::CreateNode { world: self.topic_spot(world) })];
+                // Zoomed out to the clusters, with the grid on, they can be
+                // tidied from here, where they're being looked at.
+                if self.config.cluster_grid && !self.clusters.list.is_empty() && self.camera.zoom < self.config.cluster_zoom {
+                    items = items.push(item(None, "Tidy clusters", Message::TidyTopics));
+                    // Gathered toward where the menu was asked for: the
+                    // selected clusters, when there are, or all of them.
+                    let selected = !self.selected.is_empty();
+                    if selected {
+                        items = items.push(item(None, "Tidy selected clusters", Message::TidySelectedTopics));
+                    }
+                    let gather = if selected { "Gather selected clusters" } else { "Gather clusters" };
+                    items = items.push(item(None, gather, Message::GatherTopics { selected, at: Some(world) }));
+                }
+                items
+                    .push(sep())
+                    .push(item(Some(self.config.auto_layout), "Auto-layout", Message::ToggleAutoLayout))
+                    .push(sep())
+                    .push(item(Some(self.config.snap_to_grid), "Snap to grid", Message::ToggleSnap))
+                    .push(sep())
+                    .push(item(None, "Paste", Message::Paste { world }))
+                    .width(Length::Fixed(200.0))
+                    .spacing(4)
+                    .into()
+            }
             ContextMenuKind::Node => self.node_menu(item_style, delete_style, sep),
             ContextMenuKind::Link => self.link_menu(delete_style, sep),
         };

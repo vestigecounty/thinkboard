@@ -44,6 +44,7 @@ use thinkboard_core::embed::Embeds;
 
 mod ai;
 mod cards;
+mod cells;
 mod clusters;
 mod fps;
 mod input;
@@ -170,6 +171,9 @@ pub struct Board<'a> {
     /// A right-click menu is open: Esc closes it before it does anything else.
     pub context_menu: bool,
     pub show_fps: bool,
+    /// Whether "Tidy clusters" is holding the topic cells' borders up
+    /// (`Board::draw_cells`).
+    pub cells_flash: bool,
     /// Spawn animation start times of freshly created nodes.
     pub spawning: &'a HashMap<usize, Instant>,
     /// Pre-rasterized text bitmaps, the primary way node text is drawn;
@@ -411,13 +415,31 @@ impl canvas::Program<Message> for Board<'_> {
             // even with the mouse holding still.
             Event::Window(iced::window::Event::RedrawRequested(_)) => {
                 let now = Instant::now();
+                // The topic cells' borders: up while a cluster is dragged,
+                // while a tidy holds them, and while the board zooms, till a
+                // moment after — the first zoom seen isn't a change.
+                let zoom = self.camera.zoom;
+                if state.zoom_seen != zoom {
+                    if state.zoom_seen > 0.0 {
+                        state.zoomed_at = Some(now);
+                    }
+                    state.zoom_seen = zoom;
+                }
+                let after_zoom = state.zoomed_at.map(|at| at + cells::CELLS_AFTER_ZOOM).filter(|&until| until > now);
+                let wanted = self.config.cluster_grid
+                    && (matches!(state.kind, Kind::DraggingCluster { .. }) || self.cells_flash || after_zoom.is_some());
+                let fade = self.cells_fade_secs();
+                state.cells.aim(if wanted { 1.0 } else { 0.0 }, now, fade);
+                let fading = state.cells.moving(now, fade);
                 // ⌘ held by itself, waiting on the switcher's time; an
-                // answer's cost, held until it's due to fade, and fading.
+                // answer's cost, held until it's due to fade, and fading;
+                // the end of the borders' stay after a zoom.
                 let wait = state
                     .command_held
                     .map(|since| since + SHOW_SWITCHER_AFTER)
                     .into_iter()
                     .chain(self.spent_redraw())
+                    .chain(after_zoom)
                     .min()
                     .map(canvas::Action::request_redraw_at);
                 // A task's box's ring growing or shrinking.
@@ -433,7 +455,7 @@ impl canvas::Program<Message> for Board<'_> {
                     }
                     None => wait,
                 };
-                if ringing { Some(canvas::Action::request_redraw()) } else { action }
+                if ringing || fading { Some(canvas::Action::request_redraw()) } else { action }
             }
             _ => None,
         }
@@ -597,6 +619,14 @@ impl Stacked<Message> for Board<'_> {
         }
 
         let mut geometries = vec![(geometry, false)];
+        // The topic cells' borders, under everything on the board, as far as
+        // they've faded in. Uncached: they fade frame by frame.
+        let strength = state.cells.value(Instant::now(), self.cells_fade_secs());
+        if self.config.cluster_grid && strength > 0.0 {
+            let mut cells = Frame::new(renderer, bounds.size());
+            self.draw_cells(&mut cells, strength);
+            geometries.insert(0, (cells.into_geometry(), false));
+        }
         // Each in a layer of its own (`Layered`), so a card here covers the text
         // of one beneath it, as a card in the same layer can't — which is what
         // a plane exists for, so every one asks.
@@ -655,19 +685,7 @@ impl Stacked<Message> for Board<'_> {
             self.draw_spent(&mut overlay);
 
             if let Some(marquee) = &state.marquee {
-                let rect = rect_from_points(marquee.start, marquee.current);
-                overlay.fill_rectangle(
-                    rect.position(),
-                    rect.size(),
-                    Color { a: 0.12, ..self.theme.accent },
-                );
-                overlay.stroke_rectangle(
-                    rect.position(),
-                    rect.size(),
-                    Stroke::default()
-                        .with_color(Color { a: 0.9, ..self.theme.accent })
-                        .with_width(1.0),
-                );
+                self.draw_marquee(&mut overlay, marquee);
             }
 
             match state.kind {
@@ -696,6 +714,12 @@ impl Stacked<Message> for Board<'_> {
             // frame it holds a port dot or a highlight, which sit fine in the
             // layer below, and a layer is a pass of the whole window.
             geometries.push((overlay.into_geometry(), self.overlay_covers_cards()));
+        } else if let Some(marquee) = &state.marquee {
+            // Zoomed out to the clusters there's no overlay, but a marquee
+            // drawn there selects clusters, and has to be seen.
+            let mut frame = Frame::new(renderer, bounds.size());
+            self.draw_marquee(&mut frame, marquee);
+            geometries.push((frame.into_geometry(), false));
         }
 
         // Where the cards are, when none of them is on screen. Its own
@@ -741,6 +765,17 @@ impl Stacked<Message> for Board<'_> {
 }
 
 impl Board<'_> {
+    /// A rubber band being dragged out: a wash of the accent, outlined.
+    fn draw_marquee(&self, frame: &mut Frame, marquee: &Marquee) {
+        let rect = rect_from_points(marquee.start, marquee.current);
+        frame.fill_rectangle(rect.position(), rect.size(), Color { a: 0.12, ..self.theme.accent });
+        frame.stroke_rectangle(
+            rect.position(),
+            rect.size(),
+            Stroke::default().with_color(Color { a: 0.9, ..self.theme.accent }).with_width(1.0),
+        );
+    }
+
     /// Content opacity during the overlay entrance/exit.
     fn scene_alpha(&self) -> f32 {
         if self.overlay {

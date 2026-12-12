@@ -482,6 +482,51 @@ fn canvas_tab(app: &App, look: Look) -> Vec<Element<'_, Message>> {
             .control(grid)
             .desc("Also on the canvas right-click menu.")
             .build(app, look),
+        setting(Field::TopicCells)
+            .control(switch(look, Field::TopicCells, c.cluster_grid, true))
+            .desc("Keeps a large board tidy by guiding clusters of cards into a grid. \"Tidy clusters\" in the command palette puts them all in place.")
+            .wide(
+                // Small, to the right, and playing only while one of its two
+                // rows is selected: elsewhere it holds still, tidied.
+                container(
+                    canvas::Canvas::new(CellsSketch {
+                        width: c.cluster_cell_width,
+                        look,
+                        playing: c.animation_scale > 0.0
+                            && matches!(app.settings_focus, Some(Field::TopicCells | Field::TopicCellSize)),
+                    })
+                    .width(SKETCH_WIDTH)
+                    .height(SKETCH_HEIGHT),
+                )
+                .width(Fill)
+                .align_x(Alignment::End),
+            )
+            .build(app, look),
+        {
+            // Three sizes; a width set by hand in the file is none of them,
+            // and the row says so, or it would look unset.
+            let size = c.topic_cell_size();
+            let sizes = crate::config::TOPIC_CELL_SIZES.map(|(key, label, _)| (key, label));
+            let row = setting(Field::TopicCellSize)
+                .control(segments(look, Field::TopicCellSize, sizes, size, c.cluster_grid))
+                .desc("How much room each cluster gets.");
+            let row = if size.is_empty() {
+                row.note(quiet(look, format!("{} wide, set in the config file.", c.cluster_cell_width)))
+            } else {
+                row
+            };
+            // Greyed while there's no grid to size, and says what it waits
+            // on, with the way to it — as double-click does.
+            if c.cluster_grid {
+                row
+            } else {
+                let on = Message::Settings(Msg::Toggle(Field::TopicCells, true));
+                row.enabled(false).note(
+                    row![quiet(look, "Needs the cluster grid on."), link(look, "Turn it on", on)].align_y(Alignment::Center),
+                )
+            }
+        }
+        .build(app, look),
         setting(Field::AutoLayout)
             .control(switch(look, Field::AutoLayout, c.auto_layout, true))
             .desc("Lays the linked cards out again each time one is added.")
@@ -492,6 +537,7 @@ fn canvas_tab(app: &App, look: Look) -> Vec<Element<'_, Message>> {
                 Field::AutoLayoutDirection,
                 [("LR", "Left to right"), ("TD", "Top down")],
                 &c.auto_layout_direction,
+                true,
             ))
             .desc("Which way auto-layout runs.")
             .build(app, look),
@@ -1156,19 +1202,27 @@ fn portal_words(portal: &Portal) -> &'static str {
 }
 
 /// Two or three choices side by side, the chosen one raised.
-fn segments<'a>(look: Look, field: Field, options: [(&'static str, &'static str); 2], chosen: &str) -> Element<'a, Message> {
+fn segments<'a, const N: usize>(
+    look: Look,
+    field: Field,
+    options: [(&'static str, &'static str); N],
+    chosen: &str,
+    enabled: bool,
+) -> Element<'a, Message> {
+    // Faded as a switch is, when it waits on another row.
+    let fade = move |color: Color| if enabled { color } else { Color { a: color.a * 0.45, ..color } };
     let mut bar = Row::new();
     for (value, label) in options {
         let on = chosen == value;
         bar = bar.push(
-            button(say(label, Type::Control, look.font, if on { look.text } else { look.muted }))
+            button(say(label, Type::Control, look.font, fade(if on { look.text } else { look.muted })))
                 .padding([4, 10])
                 .style(move |_theme, _status| button::Style {
-                    background: on.then(|| mix(look.control, look.text, 0.06).into()),
+                    background: on.then(|| fade(mix(look.control, look.text, 0.06)).into()),
                     border: Border { radius: 5.0.into(), ..Border::default() },
                     ..button::Style::default()
                 })
-                .on_press(Message::Settings(Msg::Pick(field, value.to_owned()))),
+                .on_press_maybe(enabled.then(|| Message::Settings(Msg::Pick(field, value.to_owned())))),
         );
     }
     container(bar)
@@ -1800,6 +1854,206 @@ fn list(look: Look) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style {
         }
         .into(),
         border: Border { radius: 6.0.into(), ..Border::default() },
+    }
+}
+
+/// How big the topic cells' sketch is: a patch of board, not a banner.
+const SKETCH_WIDTH: f32 = 200.0;
+const SKETCH_HEIGHT: f32 = 66.0;
+/// What the sketch's clusters and cells, laid out below at 340 by 112, are
+/// drawn at.
+const SKETCH_SCALE: f32 = SKETCH_WIDTH / 340.0;
+/// A cell's width in the sketch at the medium size, the others in
+/// proportion: big enough that a small one can still be made out, and
+/// small enough that a large one leaves room for its neighbours.
+const SKETCH_CELL: f32 = 48.0 * SKETCH_SCALE;
+/// How long the sketch takes to go round once, in seconds: left as they
+/// were, tidied, held, and gone and back again to start over.
+const SKETCH_LOOP: f32 = 7.0;
+/// When in the loop things move, in seconds; between, they hold still.
+const SKETCH_MOVING: [(f32, f32); 3] = [(1.0, 2.4), (5.0, 5.8), (6.4, 7.0)];
+
+/// The sketch's clusters, where they're left before tidying: each its cards'
+/// boxes, in px about the sketch's middle, and the links between them.
+///
+/// Left along the middle row, at odd heights and gaps, so they settle in
+/// the clear middle of the sketch. The chain is wider than a small or medium
+/// cell and takes two; the lone card is near enough the pair to join its
+/// cell once cells are large.
+const SKETCH_CLUSTERS: [SketchCluster; 4] = [
+    // A card and the two it leads to.
+    (&[(-100.0, -14.0, 13.0, 8.0), (-82.0, -20.0, 11.0, 6.0), (-82.0, -9.0, 11.0, 6.0)], &[(0, 1), (0, 2)]),
+    // A chain.
+    (&[(-38.0, 6.0, 10.0, 6.0), (-25.0, 6.0, 10.0, 6.0), (-12.0, 6.0, 10.0, 6.0), (1.0, 6.0, 10.0, 6.0)], &[(0, 1), (1, 2), (2, 3)]),
+    // Two side by side.
+    (&[(32.0, -16.0, 12.0, 7.0), (47.0, -16.0, 12.0, 7.0)], &[]),
+    // A card on its own.
+    (&[(80.0, 0.0, 13.0, 8.0)], &[]),
+];
+
+/// A cluster in the sketch: its cards' boxes, and its links by card.
+type SketchCluster = (&'static [(f32, f32, f32, f32)], &'static [(usize, usize)]);
+
+/// Topic cells in miniature: a honeycomb fading out toward its edges, and a
+/// few clusters of cards gliding from where they were left into cells,
+/// their cells outlined as they land — tidied by the board's own rule
+/// (`Cells::tidy`), at the size chosen, so a bigger cell takes more in and a
+/// smaller one gives the chain two. Played from the start while one of its
+/// rows is selected, and held still, tidied, otherwise.
+struct CellsSketch {
+    /// The cells' width on the board.
+    width: f32,
+    look: Look,
+    playing: bool,
+}
+
+impl CellsSketch {
+    /// Where in its loop the sketch is: how far the clusters have moved into
+    /// their cells, how strongly those are outlined, and how far the cards
+    /// are shown — all 0 to 1.
+    fn at(t: f32) -> (f32, f32, f32) {
+        let ease = |from: f32, to: f32| {
+            let x = ((t - from) / (to - from)).clamp(0.0, 1.0);
+            x * x * (3.0 - 2.0 * x)
+        };
+        match t {
+            t if t < 5.0 => (ease(1.0, 2.4), ease(1.8, 2.4), 1.0),
+            t if t < 5.8 => (1.0, 1.0 - ease(5.0, 5.8), 1.0 - ease(5.0, 5.8)),
+            t if t < 6.4 => (0.0, 0.0, 0.0),
+            _ => (0.0, 0.0, ease(6.4, 7.0)),
+        }
+    }
+}
+
+impl canvas::Program<Message> for CellsSketch {
+    /// When it started playing, while it plays.
+    type State = Option<std::time::Instant>;
+
+    /// Frames while something moves, and one when the next thing does.
+    fn update(
+        &self,
+        since: &mut Option<std::time::Instant>,
+        event: &canvas::Event,
+        _bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        if !matches!(event, canvas::Event::Window(iced::window::Event::RedrawRequested(_))) {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        if !self.playing {
+            // Held still; the next time it plays, it's from the start.
+            return since.take().map(|_| canvas::Action::request_redraw());
+        }
+        let t = now.duration_since(*since.get_or_insert(now)).as_secs_f32() % SKETCH_LOOP;
+        if SKETCH_MOVING.iter().any(|&(from, to)| (from..to).contains(&t)) {
+            return Some(canvas::Action::request_redraw());
+        }
+        let next = SKETCH_MOVING.iter().map(|&(from, _)| from).find(|&from| from > t).unwrap_or(SKETCH_LOOP + SKETCH_MOVING[0].0);
+        Some(canvas::Action::request_redraw_at(now + std::time::Duration::from_secs_f32(next - t)))
+    }
+
+    fn draw(
+        &self,
+        since: &Option<std::time::Instant>,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<Geometry> {
+        use thinkboard_core::cells::{Bounds, Cells};
+        let look = self.look;
+        let mut frame = Frame::new(renderer, bounds.size());
+        let across = (SKETCH_CELL * self.width / 3200.0).clamp(8.0, 140.0);
+        // The board's margin, at the sketch's scale.
+        let grid = Cells::new(across).with_margin(thinkboard_core::cells::MARGIN * across / self.width);
+        // The sketch's middle is a cell's.
+        let middle = Point::new(bounds.width / 2.0, bounds.height / 2.0);
+        let origin = grid.center((0, 0));
+        let screen = |(x, y): (f32, f32)| Point::new(x - origin.0 + middle.x, y - origin.1 + middle.y);
+        let world = |(x, y, w, h): Bounds| (x + origin.0, y + origin.1, w, h);
+        let scaled = |(x, y, w, h): Bounds| (x * SKETCH_SCALE, y * SKETCH_SCALE, w * SKETCH_SCALE, h * SKETCH_SCALE);
+        let view = (origin.0 - middle.x, origin.1 - middle.y, bounds.width, bounds.height);
+        // Faded out toward the edges, as if cut from a larger board. In
+        // translucent ink: the row behind it is tinted while it's focused,
+        // which ink mixed with the panel's colour would show up against.
+        let fade = |p: Point| {
+            let d = ((p.x - middle.x) / middle.x).hypot((p.y - middle.y) / middle.y);
+            let x = ((d - 0.5) / 0.5).clamp(0.0, 1.0);
+            1.0 - x * x * (3.0 - 2.0 * x)
+        };
+
+        // Tidied, held still; playing, from where it's got to — and from
+        // the start on the frame that starts it, before its clock is set.
+        let t = match (self.playing, since) {
+            (true, Some(since)) => since.elapsed().as_secs_f32() % SKETCH_LOOP,
+            (true, None) => 0.0,
+            (false, _) => 3.0,
+        };
+        let (moved, outlined, shown) = Self::at(t);
+        // Each cluster by its cards, as the board's are.
+        let clusters: Vec<Vec<Bounds>> = SKETCH_CLUSTERS
+            .iter()
+            .map(|(cards, _)| cards.iter().map(|&card| world(scaled(card))).collect())
+            .collect();
+        let offsets = grid.tidy(&clusters, &[]);
+        let placed: Vec<Vec<Bounds>> = clusters
+            .iter()
+            .zip(&offsets)
+            .map(|(cards, &(dx, dy))| cards.iter().map(|&(x, y, w, h)| (x + dx, y + dy, w, h)).collect())
+            .collect();
+        // A joint's arm, fading out toward its tip.
+        // `edge` is how much the edges fade it: the faint field all the way,
+        // the clusters' cells less, so a large one's far corners still show.
+        let arm = |frame: &mut Frame, (a, b): (Point, Point), ink: Color, strength: f32, width: f32, edge: f32| {
+            let ink = Color { a: ink.a * strength * (1.0 - edge * (1.0 - fade(a))), ..ink };
+            let fading = canvas::gradient::Linear::new(a, b)
+                .add_stop(0.0, ink)
+                .add_stop(0.4, Color { a: ink.a * 0.75, ..ink })
+                .add_stop(1.0, Color { a: 0.0, ..ink });
+            let line = Pen::line(a, b);
+            frame.stroke(&line, Stroke { style: canvas::Style::Gradient(fading.into()), ..Stroke::default().with_width(width) });
+        };
+        // The honeycomb, as the board draws a cluster's cells: a "Y" at each
+        // corner, fading out along the sides.
+        let every: Vec<thinkboard_core::cells::Line> = grid
+            .under(view)
+            .into_iter()
+            .flat_map(|cell| {
+                let corners = grid.corners(cell);
+                (0..6).map(move |i| (corners[i], corners[(i + 1) % 6]))
+            })
+            .collect();
+        for (a, b) in grid.joints(&every, 0.22) {
+            arm(&mut frame, (screen(a), screen(b)), look.muted, 0.6, 1.0, 1.0);
+        }
+        if outlined > 0.0 {
+            for (a, b) in grid.joints(&grid.lines(&placed, view), 0.3) {
+                arm(&mut frame, (screen(a), screen(b)), look.text, 0.9 * outlined, 1.4, 0.4);
+            }
+        }
+        if shown > 0.0 {
+            for ((cards, links), &(dx, dy)) in SKETCH_CLUSTERS.iter().zip(&offsets) {
+                let at = |&card: &(f32, f32, f32, f32)| {
+                    let (x, y, w, h) = scaled(card);
+                    let corner = screen((x + origin.0 + dx * moved, y + origin.1 + dy * moved));
+                    Rectangle::new(corner, Size::new(w, h))
+                };
+                let link_ink = Color { a: 0.7 * shown, ..look.muted };
+                for &(from, to) in links.iter() {
+                    let (a, b) = (at(&cards[from]), at(&cards[to]));
+                    let line = Pen::line(Point::new(a.x + a.width, a.center_y()), Point::new(b.x, b.center_y()));
+                    frame.stroke(&line, Stroke::default().with_color(link_ink).with_width(1.0));
+                }
+                for (i, card) in cards.iter().enumerate() {
+                    let rect = at(card);
+                    let ink = if i == 0 { look.accent } else { look.muted };
+                    let fill = Color { a: 0.8 * shown, ..ink };
+                    frame.fill(&Pen::rounded_rectangle(rect.position(), rect.size(), 2.0.into()), fill);
+                }
+            }
+        }
+        vec![frame.into_geometry()]
     }
 }
 

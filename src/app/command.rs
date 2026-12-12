@@ -68,6 +68,14 @@ pub(crate) enum CommandId {
     PasteAsText,
     DeleteSelected,
     AddNode,
+    /// The board's clusters moved into the cluster grid's cells.
+    TidyTopics,
+    /// The selected clusters moved into the grid's cells; the rest stay.
+    TidySelectedTopics,
+    /// The clusters tidied and drawn together, the room between them gone.
+    GatherTopics,
+    /// The same, for the selected clusters; the rest stay.
+    GatherSelectedTopics,
     /// The vault's notes to pick one from, as a note card.
     AddNoteFromVault,
     AskAi,
@@ -124,6 +132,9 @@ impl CommandId {
             {
                 Some("Select a card first")
             }
+            CommandId::TidySelectedTopics | CommandId::GatherSelectedTopics if app.selected.is_empty() => {
+                Some("Select a cluster first")
+            }
             CommandId::GroupSelection if !app.groupable_selection() => {
                 Some("Select two or more cards")
             }
@@ -132,6 +143,14 @@ impl CommandId {
             CommandId::SwitchCanvas if !app.has_vault() => Some("Open a vault first"),
             // The board's own vault; the welcome board has none of its own.
             CommandId::AddNoteFromVault if app.notes_vault().is_none() => Some("Open a vault first"),
+            CommandId::TidyTopics
+            | CommandId::TidySelectedTopics
+            | CommandId::GatherTopics
+            | CommandId::GatherSelectedTopics
+                if !app.config.cluster_grid =>
+            {
+                Some("Needs the cluster grid — Settings → Canvas")
+            }
             CommandId::Setting(field) | CommandId::Choice(field, _) => settings_unavailable(app, field),
             _ => None,
         }
@@ -147,6 +166,7 @@ fn settings_unavailable(app: &App, field: Field) -> Option<&'static str> {
         {
             Some("Overlay only")
         }
+        Field::TopicCellSize if !app.config.cluster_grid => Some("Needs the cluster grid on"),
         Field::DoubleClickAddsCard if app.config.click_dismisses(app.overlay) => {
             Some("Needs click-to-dismiss off")
         }
@@ -289,11 +309,15 @@ static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd(AskAi, "Ask AI", "generate llm gpt", None, Selection),
         cmd(Distribute, "Auto-layout selection", "distribute arrange tidy", None, Selection),
         cmd(GroupSelection, "Group selection", "frame box enclose", None, Selection),
+        cmd(TidySelectedTopics, "Tidy selected clusters", "topics arrange cells grid organize organise layout", None, Selection),
+        cmd(GatherSelectedTopics, "Gather selected clusters", "topics compact pack together close gaps cells grid", None, Selection),
         cmd(Copy, "Copy", "clipboard", Keys::command("C"), Selection),
         cmd(CopyChain, "Copy chain", "clipboard prompt upstream ancestors", Keys::command_alt("C"), Selection),
         cmd(SelectChain, "Select chain", "upstream ancestors leading", None, Selection),
         cmd(DeleteSelected, "Delete selection", "remove", Keys::bare(Key::Delete), Selection),
         cmd(AddNode, "Add card", "new note node", None, Board),
+        cmd(TidyTopics, "Tidy clusters", "topics arrange cells grid organize organise layout spread space", None, Board),
+        cmd(GatherTopics, "Gather clusters", "topics compact pack together close gaps cells grid", None, Board),
         cmd(AddNoteFromVault, "Add note from vault…", "note file markdown md obsidian embed insert existing", None, Board),
         cmd(FitBoard, "Fit board to view", "zoom all overview everything", Keys::command("0"), Board),
         cmd(SwitchCanvas, "Switch board…", "vault browse canvas open recent switch", Keys::command("O"), Board),

@@ -66,6 +66,8 @@ pub(crate) enum Field {
     // Canvas
     SnapToGrid,
     SnapGridSize,
+    TopicCells,
+    TopicCellSize,
     AutoLayout,
     AutoLayoutDirection,
     ZoomSpeed,
@@ -136,7 +138,7 @@ pub(crate) const FILE_ONLY: [&str; 19] = [
     "antialiasing",
     "pan_on_fractional_scroll",
     "image_memory_mb",
-];
+    ];
 
 /// A settings-form edit. `Slide`/`Edit` change the value live; `Commit` (slider
 /// release, text submit) is when it's persisted to disk.
@@ -255,7 +257,7 @@ pub(crate) fn index() -> Vec<Field> {
     }
     fields.extend([
         LinkStyle, ArrowTip, CenterCardText, CardScrollbars, ColoredCardOpacity, MaxCardWidth,
-        SnapToGrid, AutoLayout, AutoLayoutDirection, ZoomSpeed, PanInertia,
+        SnapToGrid, TopicCells, TopicCellSize, AutoLayout, AutoLayoutDirection, ZoomSpeed, PanInertia,
         AiProvider, AiUrl, AiModel, AiApiKey, AiCardColor, AiThinking,
         RasterizeText, ClusterZoom, AnimationScale, ThemeCss, Canvas,
     ]);
@@ -288,6 +290,8 @@ impl Field {
             Field::MaxCardWidth => "Card grows to",
             Field::SnapToGrid => "Snap to grid",
             Field::SnapGridSize => "Grid spacing",
+            Field::TopicCells => "Cluster grid",
+            Field::TopicCellSize => "Grid size",
             Field::AutoLayout => "Auto-layout when adding a linked card",
             Field::AutoLayoutDirection => "Layout direction",
             Field::ZoomSpeed => "Zoom speed",
@@ -325,7 +329,8 @@ impl Field {
             | PersistAcrossSpaces | OverlayDim | Windowed | CheckForUpdates => Tab::General,
             Theme | Font | OverlayBackdrop | OverlayImage | TrayIconMonochrome | LinkStyle | ArrowTip
             | CenterCardText | CardScrollbars | ColoredCardOpacity | MaxCardWidth => Tab::Appearance,
-            SnapToGrid | SnapGridSize | AutoLayout | AutoLayoutDirection | ZoomSpeed | PanInertia => Tab::Canvas,
+            SnapToGrid | SnapGridSize | TopicCells | TopicCellSize | AutoLayout | AutoLayoutDirection | ZoomSpeed
+            | PanInertia => Tab::Canvas,
             AiProvider | AiUrl | AiModel | AiApiKey | AiCardColor | AiThinking => Tab::Ai,
             RasterizeText | ClusterZoom | AnimationScale | ThemeCss | Canvas => Tab::Advanced,
         }
@@ -335,9 +340,11 @@ impl Field {
         use Field::*;
         match self {
             SummonGesture | DismissOnBackgroundClick | DoubleClickAddsCard | PersistAcrossSpaces | Windowed
-            | CheckForUpdates | TrayIconMonochrome | CenterCardText | CardScrollbars | SnapToGrid | AutoLayout | AiThinking
+            | CheckForUpdates | TrayIconMonochrome | CenterCardText | CardScrollbars | SnapToGrid | TopicCells | AutoLayout | AiThinking
             | RasterizeText => Kind::Switch,
-            OverlayBackdrop | LinkStyle | ArrowTip | AutoLayoutDirection | AiProvider | AiCardColor => Kind::Choice,
+            OverlayBackdrop | LinkStyle | ArrowTip | TopicCellSize | AutoLayoutDirection | AiProvider | AiCardColor => {
+                Kind::Choice
+            }
             Theme | Font | AiModel => Kind::Picker,
             SummonHotkey | Vault | OverlayDim | OverlayImage | ColoredCardOpacity | MaxCardWidth | SnapGridSize
             | ZoomSpeed | PanInertia | AiUrl | AiApiKey | ClusterZoom | AnimationScale | ThemeCss | Canvas => Kind::Row,
@@ -366,6 +373,8 @@ impl Field {
             Field::ColoredCardOpacity => "colour color transparency",
             Field::MaxCardWidth => "card width size",
             Field::SnapToGrid => "grid align",
+            Field::TopicCells => "topic topics cells hexagon honeycomb tidy slots organize",
+            Field::TopicCellSize => "topic cells cluster hexagon honeycomb big small large width",
             Field::AutoLayout => "layout arrange",
             Field::AutoLayoutDirection => "layout direction flow",
             Field::ZoomSpeed => "zoom wheel pinch sensitivity",
@@ -423,6 +432,10 @@ impl App {
             Field::OverlayBackdrop => OverlayBackdrop::offered()
                 .into_iter()
                 .map(|backdrop| choice(backdrop.label(), Msg::Backdrop(backdrop), OverlayBackdrop::of(c) == backdrop, ""))
+                .collect(),
+            Field::TopicCellSize => crate::config::TOPIC_CELL_SIZES
+                .into_iter()
+                .map(|(key, label, _)| choice(label, Msg::Pick(field, key.to_owned()), c.topic_cell_size() == key, ""))
                 .collect(),
             Field::AutoLayoutDirection => [("LR", "Left to right", "horizontal"), ("TD", "Top down", "vertical")]
                 .into_iter()
@@ -493,6 +506,8 @@ impl Field {
             Field::MaxCardWidth => moved(c.max_card_width, d.max_card_width),
             Field::SnapToGrid => c.snap_to_grid != d.snap_to_grid,
             Field::SnapGridSize => moved(c.snap_grid_size, d.snap_grid_size),
+            Field::TopicCells => c.cluster_grid != d.cluster_grid,
+            Field::TopicCellSize => moved(c.cluster_cell_width, d.cluster_cell_width),
             Field::AutoLayout => c.auto_layout != d.auto_layout,
             Field::AutoLayoutDirection => c.auto_layout_direction != d.auto_layout_direction,
             Field::ZoomSpeed => moved(c.zoom_speed, d.zoom_speed),
@@ -609,6 +624,12 @@ pub(crate) fn apply(config: &mut Config, field: Field, value: Value) {
                 .to_owned();
         }
         (Field::SnapToGrid, Value::Bool(b)) => config.snap_to_grid = b,
+        (Field::TopicCells, Value::Bool(b)) => config.cluster_grid = b,
+        (Field::TopicCellSize, Value::Text(key)) => {
+            if let Some(&(_, _, width)) = crate::config::TOPIC_CELL_SIZES.iter().find(|&&(k, _, _)| k == key) {
+                config.cluster_cell_width = width;
+            }
+        }
         (Field::AutoLayout, Value::Bool(b)) => config.auto_layout = b,
         (Field::AiThinking, Value::Bool(b)) => config.ai_thinking = b,
 
@@ -1032,6 +1053,7 @@ impl App {
             Field::AiThinking => c.ai_thinking,
             Field::Windowed => c.windowed,
             Field::SnapToGrid => c.snap_to_grid,
+            Field::TopicCells => c.cluster_grid,
             Field::AutoLayout => c.auto_layout,
             _ => false,
         }
@@ -1302,12 +1324,27 @@ mod tests {
             Field::CheckForUpdates, Field::Theme, Field::Font, Field::OverlayBackdrop, Field::TrayIconMonochrome, Field::LinkStyle,
             Field::ArrowTip,
             Field::CenterCardText, Field::CardScrollbars, Field::ColoredCardOpacity, Field::MaxCardWidth,
-            Field::SnapToGrid, Field::SnapGridSize, Field::AutoLayout, Field::AutoLayoutDirection,
+            Field::SnapToGrid, Field::SnapGridSize, Field::TopicCells, Field::TopicCellSize, Field::AutoLayout,
+            Field::AutoLayoutDirection,
             Field::ZoomSpeed, Field::PanInertia, Field::AiProvider, Field::AiCardColor, Field::AiThinking,
             Field::RasterizeText, Field::ClusterZoom, Field::AnimationScale, Field::ThemeCss,
         ] {
             assert!(!field.modified(&fresh), "{field:?} reads as changed on a fresh config");
         }
+    }
+
+    #[test]
+    fn a_grid_size_is_one_of_three_or_the_files_own() {
+        let mut c = Config::default();
+        assert!(!c.cluster_grid, "off till asked for");
+        assert_eq!(c.topic_cell_size(), "medium");
+        apply(&mut c, Field::TopicCellSize, Value::Text("large".to_owned()));
+        assert_eq!(c.cluster_cell_width, 6400.0);
+        assert!(Field::TopicCellSize.modified(&c));
+        // Set by hand: none of the three, and kept.
+        c.cluster_cell_width = 2800.0;
+        c.sanitize();
+        assert_eq!((c.topic_cell_size(), c.cluster_cell_width), ("", 2800.0));
     }
 
     #[test]

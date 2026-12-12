@@ -4735,3 +4735,136 @@ fn closing_find_selects_what_it_found() {
     assert_eq!(selected_ids(&app), ["sintra"]);
 }
 
+
+/// Two topics and a card left beside one: tidied, each
+/// topic moves whole, the card with its topic, the frame round one with it,
+/// and one undo puts it all back.
+#[test]
+fn tidying_moves_whole_topics_into_cells_and_undoes_in_one_step() {
+    use thinkboard_core::fixtures::node;
+    let card = |id: &str, x: f32, y: f32| CanvasNode { x, y, width: 220.0, height: 80.0, ..node(id) };
+    let mut frame = CanvasNode { x: -24.0, y: -44.0, width: 568.0, height: 148.0, ..node("frame") };
+    frame.kind = "group".to_owned();
+    let nodes = vec![
+        card("a1", 0.0, 0.0), card("a2", 300.0, 0.0),
+        // Too far from a to share its cell.
+        card("b1", 2300.0, 30.0), card("b2", 2600.0, 30.0),
+        // Beside b, a little further than semantic zoom joins.
+        card("stray", 2600.0, 250.0),
+        frame,
+    ];
+    let mut app = app_with(nodes, vec![]);
+    app.config.cluster_grid = true;
+    let before: Vec<(f32, f32)> = app.nodes.iter().map(|n| (n.x, n.y)).collect();
+    send(&mut app, Message::TidyTopics);
+    finish_layout(&mut app);
+    let moved = |i: usize, app: &App| (app.nodes[i].x - before[i].0, app.nodes[i].y - before[i].1);
+    assert_eq!(moved(0, &app), moved(1, &app), "a topic moves whole");
+    assert_eq!(moved(0, &app), moved(5, &app), "its frame goes with it");
+    assert_eq!(moved(2, &app), moved(3, &app));
+    assert_eq!(moved(2, &app), moved(4, &app), "the card beside a topic goes with it");
+    assert_ne!(moved(0, &app), moved(2, &app), "the topics went to cells of their own");
+    let cells = app.config.topic_grid().unwrap();
+    let (a, b) = (&app.nodes[1], &app.nodes[2]);
+    assert!(b.x - (a.x + a.width) >= cells.margin() || (b.y - (a.y + a.height)).max(a.y - (b.y + b.height)) >= cells.margin());
+    send(&mut app, Message::Undo);
+    let after: Vec<(f32, f32)> = app.nodes.iter().map(|n| (n.x, n.y)).collect();
+    assert_eq!(after, before);
+}
+
+/// The board's menu adds a card in a vacant cell's middle once the cells
+/// show, zoomed out — and where it was asked for zoomed in, inside one
+/// cell, or in a cell a topic's in.
+#[test]
+fn a_card_added_in_a_vacant_cell_starts_in_its_middle_once_zoomed_out() {
+    use thinkboard_core::fixtures::node;
+    let mut app = app_with(vec![CanvasNode { x: 300.0, y: 300.0, width: 220.0, height: 80.0, ..node("a") }], vec![]);
+    app.config.cluster_grid = true;
+    let grid = app.config.topic_grid().unwrap();
+    // Off the middle of a cell well clear of the card.
+    let (x, y) = grid.center((3, 0));
+    let vacant = Point::new(x + 300.0, y - 200.0);
+    app.camera.zoom = 1.0;
+    assert_eq!(app.topic_spot(vacant), vacant, "zoomed in");
+    app.camera.zoom = 0.2;
+    assert_eq!(app.topic_spot(vacant), Point::new(x, y));
+    // Beside the card, in its cell.
+    let taken = Point::new(420.0, 340.0);
+    assert_eq!(app.topic_spot(taken), taken, "a topic's cell");
+}
+
+/// Dragging a selected cluster at semantic zoom takes every selected cluster
+/// with it, as a selected card takes the selection; one not selected goes
+/// alone.
+#[test]
+fn a_selected_cluster_dragged_takes_the_selected_ones_with_it() {
+    use thinkboard_core::fixtures::node;
+    let card = |id: &str, x: f32| CanvasNode { x, y: 0.0, width: 200.0, height: 80.0, ..node(id) };
+    let mut app = app_with(vec![card("a", 0.0), card("b", 1000.0), card("c", 2000.0)], vec![]);
+    let cluster = |x: f32, member: usize| crate::cluster::Cluster {
+        bounds: Rectangle::new(Point::new(x, 0.0), Size::new(200.0, 80.0)),
+        text: String::new(),
+        font_size: 20.0,
+        image_id: None,
+        members: vec![member],
+    };
+    app.clusters.list = vec![cluster(0.0, 0), cluster(1000.0, 1), cluster(2000.0, 2)];
+    app.selected = vec![0, 1];
+    send(&mut app, Message::MoveCluster { index: 0, delta: Vector::new(0.0, 500.0) });
+    send(&mut app, Message::ClusterDragEnd);
+    let ys: Vec<f32> = app.nodes.iter().map(|n| n.y).collect();
+    assert_eq!(ys, vec![500.0, 500.0, 0.0], "the selected two went, the third stayed");
+    // One outside the selection goes alone.
+    app.clusters.list = vec![cluster(0.0, 0), cluster(1000.0, 1), cluster(2000.0, 2)];
+    send(&mut app, Message::MoveCluster { index: 2, delta: Vector::new(0.0, 500.0) });
+    send(&mut app, Message::ClusterDragEnd);
+    let ys: Vec<f32> = app.nodes.iter().map(|n| n.y).collect();
+    assert_eq!(ys, vec![500.0, 500.0, 500.0]);
+}
+
+/// Tidying the selected clusters moves only theirs; the rest stay where they
+/// are, and keep their cells — nothing tidied lands in one.
+#[test]
+fn tidying_the_selected_clusters_leaves_the_rest_where_they_are() {
+    use thinkboard_core::fixtures::node;
+    let card = |id: &str, x: f32, y: f32| CanvasNode { x, y, width: 220.0, height: 80.0, ..node(id) };
+    // Three loose cards, far enough apart not to join, none in a cell's middle.
+    let mut app = app_with(vec![card("a", 130.0, 170.0), card("b", 2730.0, 410.0), card("c", 5330.0, 650.0)], vec![]);
+    app.config.cluster_grid = true;
+    app.selected = vec![1];
+    let before: Vec<(f32, f32)> = app.nodes.iter().map(|n| (n.x, n.y)).collect();
+    send(&mut app, Message::TidySelectedTopics);
+    finish_layout(&mut app);
+    let after: Vec<(f32, f32)> = app.nodes.iter().map(|n| (n.x, n.y)).collect();
+    assert_eq!((after[0], after[2]), (before[0], before[2]), "the unselected stayed");
+    assert_ne!(after[1], before[1], "the selected one was tidied");
+    let grid = app.config.topic_grid().unwrap();
+    let rect = |i: usize| vec![(app.nodes[i].x, app.nodes[i].y, app.nodes[i].width, app.nodes[i].height)];
+    let others = grid.taken(&[rect(0), rect(2)]);
+    assert!(grid.claim(&rect(1)).iter().all(|cell| !others.contains(cell)), "it landed in a cell of its own");
+}
+
+/// "Gather here" on a selection draws its clusters to the point, side by
+/// side, and leaves the rest where they are.
+#[test]
+fn gathering_the_selection_brings_it_to_the_point_and_leaves_the_rest() {
+    use thinkboard_core::fixtures::node;
+    let mut app = app_with(vec![], vec![]);
+    app.config.cluster_grid = true;
+    let grid = app.config.topic_grid().unwrap();
+    let card = |id: &str, cell: (i32, i32)| {
+        let (x, y) = grid.center(cell);
+        CanvasNode { x: x - 110.0, y: y - 40.0, width: 220.0, height: 80.0, ..node(id) }
+    };
+    app.nodes = vec![card("a", (0, 0)), card("b", (6, 0)), card("c", (3, 6))];
+    app.selected = vec![0, 1];
+    let target = grid.center((3, 3));
+    let before: Vec<(f32, f32)> = app.nodes.iter().map(|n| (n.x, n.y)).collect();
+    send(&mut app, Message::GatherTopics { selected: true, at: Some(Point::new(target.0, target.1)) });
+    finish_layout(&mut app);
+    assert_eq!((app.nodes[2].x, app.nodes[2].y), before[2], "the unselected stayed");
+    let cell = |i: usize| grid.at((app.nodes[i].x + 110.0, app.nodes[i].y + 40.0));
+    let near = |c: (i32, i32)| c == (3, 3) || grid.neighbours((3, 3)).contains(&c);
+    assert!(near(cell(0)) && near(cell(1)), "{:?} {:?} not at the point", cell(0), cell(1));
+    assert!(app.nodes[0].x < app.nodes[1].x, "left still left of right");
+}

@@ -71,6 +71,7 @@ mod navigate;
 mod note_picker;
 mod theme_picker;
 mod theme_store;
+mod topics;
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 mod tray;
 mod updates;
@@ -317,6 +318,13 @@ pub(crate) enum Message {
     AutoLayout(layout::Direction),
     /// Wrap the selected nodes in a group frame.
     GroupSelection,
+    /// Moves the board's topics into topic cells (`app::topics`).
+    TidyTopics,
+    /// The same, for the topics the selection is in; the rest stay put.
+    TidySelectedTopics,
+    /// Tidies the topics — the selection's, with `selected` — and draws
+    /// them together toward `at`, or the middle of them (`app::topics`).
+    GatherTopics { selected: bool, at: Option<Point> },
     /// Toggles the "auto-layout on add" setting (persisted to config).
     ToggleAutoLayout,
     /// Toggles snap-to-grid (persisted to config).
@@ -823,6 +831,9 @@ struct App {
     picker_anim: Option<Instant>,
     /// In-progress auto-layout animation easing nodes to new positions.
     layout_anim: Option<LayoutAnim>,
+    /// When "Tidy clusters" last flashed the topic cells' borders, while they
+    /// show (`app::topics`).
+    cells_flash: Option<Instant>,
     /// Undo/redo history of document snapshots. Every change to the document
     /// records an entry — a drag or resize one for the whole gesture, a new
     /// card one with its first text, an outside change one of its own.
@@ -1067,6 +1078,7 @@ impl App {
             link_label_draft: None,
             picker_anim: None,
             layout_anim: None,
+            cells_flash: None,
             history: History::new(MAX_UNDO),
             edit_undo: None,
             last_nudge: None,
@@ -1220,6 +1232,18 @@ impl App {
             Message::GroupSelection => {
                 self.close_context_menu();
                 return self.group_selection();
+            }
+            Message::TidyTopics => {
+                self.close_context_menu();
+                self.tidy_topics(false);
+            }
+            Message::TidySelectedTopics => {
+                self.close_context_menu();
+                self.tidy_topics(true);
+            }
+            Message::GatherTopics { selected, at } => {
+                self.close_context_menu();
+                self.gather_topics(selected, at);
             }
             Message::AutoLayout(dir) => {
                 self.close_context_menu();
@@ -2116,14 +2140,26 @@ impl App {
 
     fn move_cluster(&mut self, index: usize, delta: Vector) {
         self.interacted = true;
-        let Some(cluster) = self.clusters.list.get(index) else {
+        if self.clusters.list.get(index).is_none() {
             return;
+        }
+        // A selected cluster takes every selected cluster with it, as a
+        // selected card takes the selection; one not selected goes alone.
+        let selected: std::collections::HashSet<usize> = self.selected.iter().copied().collect();
+        let whole = |cluster: &crate::cluster::Cluster| {
+            !cluster.members.is_empty() && cluster.members.iter().all(|m| selected.contains(m))
+        };
+        let moving: Vec<usize> = if whole(&self.clusters.list[index]) {
+            (0..self.clusters.list.len()).filter(|&i| whole(&self.clusters.list[i])).collect()
+        } else {
+            vec![index]
         };
         // Frames are no cluster's members, so a group goes along only when
         // every card it encloses does — one split between clusters stays.
         // Decided once, at the drag's first move.
         if self.clusters.carried.as_ref().is_none_or(|(dragging, _)| *dragging != index) {
-            let members: std::collections::HashSet<usize> = cluster.members.iter().copied().collect();
+            let members: std::collections::HashSet<usize> =
+                moving.iter().flat_map(|&c| self.clusters.list[c].members.iter().copied()).collect();
             let carried = (0..self.nodes.len())
                 .filter(|&frame| self.nodes[frame].is_group())
                 .filter(|&frame| {
@@ -2135,20 +2171,24 @@ impl App {
             self.clusters.carried = Some((index, carried));
         }
         let carried = self.clusters.carried.as_ref().map(|(_, frames)| frames.clone()).unwrap_or_default();
-        let Some(cluster) = self.clusters.list.get(index) else {
-            return;
-        };
-        // Move every member node, the groups that go with them, and the card
-        // itself; the drag ends with a recluster to resettle bounds.
-        for &m in cluster.members.clone().iter().chain(&carried) {
+        // Move every member node, the groups that go with them, and the
+        // cluster cards themselves; the drag ends with a recluster to resettle
+        // bounds.
+        let mut nodes: Vec<usize> = moving.iter().flat_map(|&c| self.clusters.list[c].members.clone()).collect();
+        nodes.extend(carried);
+        nodes.sort_unstable();
+        nodes.dedup();
+        for m in nodes {
             if let Some(node) = self.nodes.get_mut(m) {
                 node.x += delta.x;
                 node.y += delta.y;
             }
         }
-        if let Some(cluster) = self.clusters.list.get_mut(index) {
-            cluster.bounds.x += delta.x;
-            cluster.bounds.y += delta.y;
+        for c in moving {
+            if let Some(cluster) = self.clusters.list.get_mut(c) {
+                cluster.bounds.x += delta.x;
+                cluster.bounds.y += delta.y;
+            }
         }
         self.mark_dirty();
         self.cache.clear();
@@ -2486,6 +2526,10 @@ impl App {
             CommandId::PasteAsText => Message::PasteAsText { world: center },
             CommandId::DeleteSelected => Message::DeleteSelected,
             CommandId::AddNode => Message::CreateNode { world: center },
+            CommandId::TidyTopics => Message::TidyTopics,
+            CommandId::TidySelectedTopics => Message::TidySelectedTopics,
+            CommandId::GatherTopics => Message::GatherTopics { selected: false, at: None },
+            CommandId::GatherSelectedTopics => Message::GatherTopics { selected: true, at: None },
             CommandId::AddNoteFromVault => Message::OpenNotePicker,
             CommandId::AskAi => Message::AskAi,
             CommandId::Distribute => Message::AutoLayout(self.config_layout_dir()),
@@ -2759,6 +2803,11 @@ impl App {
         }
 
         // Auto-layout: ease each node from its old to its new position.
+        // The tidy's hold on the cells' borders, let go once it's over.
+        if self.cells_flash.is_some() && !self.cells_flash_held(now) {
+            self.cells_flash = None;
+        }
+
         let layout_done = if let Some(anim) = &self.layout_anim {
             let t = (now.duration_since(anim.started).as_secs_f32()
                 / self.config.anim_secs(LAYOUT_ANIM))
@@ -2768,6 +2817,12 @@ impl App {
                 if let Some(node) = self.nodes.get_mut(index) {
                     node.x = from.0 + (to.0 - from.0) * e;
                     node.y = from.1 + (to.1 - from.1) * e;
+                }
+            }
+            for &(index, from, to) in &anim.clusters {
+                if let Some(cluster) = self.clusters.list.get_mut(index) {
+                    cluster.bounds.x = from.0 + (to.0 - from.0) * e;
+                    cluster.bounds.y = from.1 + (to.1 - from.1) * e;
                 }
             }
             // Keep resetting the save debounce so only the final positions are
@@ -2806,6 +2861,7 @@ impl App {
             || !self.spawning.is_empty()
             || self.picker_anim.is_some()
             || self.layout_anim.is_some()
+            || self.cells_flash.is_some()
             || !self.ai.flows.is_empty()
             || self.ghosts_fading_in()
             || matches!(self.phase, Phase::Entering { .. } | Phase::Exiting { .. })
