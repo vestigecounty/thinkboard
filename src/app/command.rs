@@ -132,7 +132,8 @@ impl CommandId {
             {
                 Some("Select a card first")
             }
-            CommandId::TidySelectedTopics | CommandId::GatherSelectedTopics if app.selected.is_empty() => {
+            // A cluster whole, not a card of one, as the board's menu asks.
+            CommandId::TidySelectedTopics | CommandId::GatherSelectedTopics if !app.cluster_chosen() => {
                 Some("Select a cluster first")
             }
             CommandId::GroupSelection if !app.groupable_selection() => {
@@ -316,10 +317,10 @@ static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd(SelectChain, "Select chain", "upstream ancestors leading", None, Selection),
         cmd(DeleteSelected, "Delete selection", "remove", Keys::bare(Key::Delete), Selection),
         cmd(AddNode, "Add card", "new note node", None, Board),
-        cmd(TidyTopics, "Tidy clusters", "topics arrange cells grid organize organise layout spread space", None, Board),
-        cmd(GatherTopics, "Gather clusters", "topics compact pack together close gaps cells grid", None, Board),
         cmd(AddNoteFromVault, "Add note from vault…", "note file markdown md obsidian embed insert existing", None, Board),
         cmd(FitBoard, "Fit board to view", "zoom all overview everything", Keys::command("0"), Board),
+        cmd(TidyTopics, "Tidy clusters", "topics arrange cells grid organize organise layout spread space", None, Board),
+        cmd(GatherTopics, "Gather clusters", "topics compact pack together close gaps cells grid", None, Board),
         cmd(SwitchCanvas, "Switch board…", "vault browse canvas open recent switch", Keys::command("O"), Board),
         cmd(NewBoard, "New board", "create file", None, Board),
         cmd(OpenBoard, "Open board from file…", "file canvas load", None, Board),

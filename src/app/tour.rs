@@ -4092,6 +4092,8 @@ fn small_windows() {
 ///   `dismiss` — its hotkey and Esc.
 /// - `size WxH` — the window; `look x,y zoom` — the world point at its centre
 ///   and the zoom; `fit` — framed as ⌘0 frames it. `shot NAME` — a PNG.
+/// - `config KEY VALUE` — a setting, as the config file has it, VALUE in
+///   JSON: `config cluster_grid true`.
 /// - `clear` — an empty board, the file's cards kept back to `plop`;
 ///   `plop ID` — the file's card lands, with its links to what's there.
 /// - `answer FILE` — AI set up to answer every question with FILE's text
@@ -4175,6 +4177,14 @@ fn canvas() {
             "fit" => {
                 tour.send(Message::FitBoard);
                 tour.settle();
+            }
+            "config" => {
+                let (key, value) = rest.split_once(' ').expect("KEY VALUE");
+                let mut config = serde_json::to_value(&tour.app.config).expect("the config as JSON");
+                config[key] = serde_json::from_str(value.trim()).expect("a JSON value");
+                tour.app.config = serde_json::from_value(config).expect("a config");
+                tour.app.config.sanitize();
+                tour.app.cache.clear();
             }
             "shot" => tour.shot(rest),
             // Read before launch; see above.
@@ -4693,6 +4703,28 @@ impl Recording {
             })
             .collect();
         let cluster_links: Vec<[usize; 2]> = app.clusters.links.iter().map(|link| [link.from, link.to]).collect();
+        // The cluster grid's taken cells, shape by shape, each as its outline
+        // round them — unpadded, in world units; the page pads and rounds
+        // them at its zoom, as `Board::draw_cells` does — while they show,
+        // and how far: the flash a tidy, a gather or a new size or shape
+        // puts them up for (`App::cells_shown`). Not a dragged cluster's,
+        // which is the board's own to fade.
+        let cells_shown = app.cells_shown(Instant::now());
+        let cells: Vec<Vec<[f32; 2]>> = app
+            .config
+            .topic_grid()
+            .filter(|_| cells_shown > 0.0)
+            .map(|grid| {
+                // As the board draws them: from its clusters.
+                let groups = app.clusters.list.iter().map(|c| ((c.bounds.x, c.bounds.y, c.bounds.width, c.bounds.height), c.members.as_slice()));
+                let claimed = thinkboard_core::cells::topics_of(&app.nodes, groups, &app.clusters.links).claimed(&app.nodes);
+                grid.regions(&claimed)
+                    .iter()
+                    .flat_map(|region| grid.outline(region, 0.0))
+                    .map(|outline| outline.into_iter().map(|(x, y)| [x, y]).collect())
+                    .collect()
+            })
+            .unwrap_or_default();
         let editing = app.editing.as_ref().and_then(|editing| {
             let node = app.nodes.get(editing.index)?;
             let editor = app.editor_box(editing.index)?;
@@ -4780,6 +4812,9 @@ impl Recording {
                 ContextMenuKind::Canvas { .. } => serde_json::json!({
                     "autoLayout": app.config.auto_layout,
                     "snap": app.config.snap_to_grid,
+                    // The cluster grid's rows, when it offers them: whether
+                    // they're the selected clusters'.
+                    "clusters": app.cluster_menu_rows(),
                 }),
                 _ => serde_json::json!({
                     "ai": app.config.ai_enabled(),
@@ -4845,6 +4880,8 @@ impl Recording {
             "selected": selected,
             "clusters": clusters,
             "clusterLinks": cluster_links,
+            "cells": cells,
+            "cellsShown": cells_shown,
             "editing": editing,
             "menu": menu,
             "panel": panel,
@@ -4887,9 +4924,9 @@ fn topic_cells() {
     let mut tour = Tour::new("topic_cells", first_launch(sprawling_board));
     let json = sprawling_board(&tour.app.theme).to_canvas_json().expect("the board as a file");
     std::fs::write(tour.out.join("sprawling.canvas"), json).expect("the board's file");
+    // The grid is on by default, and its cells hidden till they're wanted.
+    assert!(tour.app.config.cluster_grid, "the cluster grid on by default");
     tour.shot("sprawling");
-    tour.palette("cluster grid");
-    tour.shot("cells-on");
     // The vacant cell nearest the middle of the view, right-clicked off its
     // middle.
     let grid = tour.app.config.topic_grid().expect("topic cells on");
@@ -4909,14 +4946,8 @@ fn topic_cells() {
     tour.press(mouse::Button::Left);
     tour.move_to(grip + Vector::new(60.0, 30.0));
     tour.move_to(grip + Vector::new(160.0, 90.0));
-    // The borders fade in, and out after the drop: a frame starts each, and
-    // the time passes.
-    tour.redraw();
-    tour.wait(Duration::from_millis(700));
     tour.shot("a-topic-dragged");
     tour.release(mouse::Button::Left);
-    tour.redraw();
-    tour.wait(Duration::from_millis(1200));
     tour.shot("a-topic-dropped");
     // A marquee over the clusters selects them whole, ringed.
     tour.move_to(Point::new(20.0, 20.0));
@@ -4960,40 +4991,40 @@ fn topic_cells() {
     tour.wait(Duration::from_millis(2500));
     tour.chord(Modifiers::COMMAND, "0");
     tour.shot("gathered");
-    // Tidied: the borders flash in, hold through the tidy, and fade.
+    // Tidied, all of them: the cells fade in, hold through the tidy, and
+    // fade out.
     let mut flash = tour.strip("tidy-flash", Rectangle::new(Point::ORIGIN, VIEWPORT));
     let start = Instant::now();
     tour.send(Message::TidyTopics);
-    for at in [200u64, 700, 1300, 2000, 2600] {
+    for at in [200u64, 700, 1300, 2000, 2600, 3200] {
         std::thread::sleep((start + Duration::from_millis(at)).saturating_duration_since(Instant::now()));
+        // A frame's draw is its redraw; `redraw` settles, which would wait
+        // the flash out.
         tour.pump();
         tour.send(Message::Tick(Instant::now()));
-        tour.redraw();
         tour.frame(&mut flash, &format!("+{at} ms"));
     }
     tour.save(flash, 3);
+    tour.settle();
     tour.chord(Modifiers::COMMAND, "0");
-    tour.redraw();
-    tour.wait(Duration::from_millis(1800));
     tour.shot("tidied");
-    // Zoomed out a step — from a step in, as fitted it's as far out as it
-    // goes: the borders come up as it zooms, and go a moment after it stops.
-    tour.wheel(Point::new(720.0, 450.0), 2.0);
-    tour.redraw();
-    tour.wait(Duration::from_millis(2000));
-    tour.redraw();
-    tour.wait(Duration::from_millis(100));
-    tour.wheel(Point::new(720.0, 450.0), -1.0);
-    tour.redraw();
-    tour.wait(Duration::from_millis(150));
-    tour.shot("zooming-out");
-    tour.redraw();
-    tour.wait(Duration::from_millis(1800));
-    tour.redraw();
-    tour.shot("a-moment-after");
+    // A right-click on a cluster is the board's menu, with the cluster
+    // selected — never the menu of a card it stands for, though one lies
+    // right under the pointer.
+    let (members, card) = {
+        let cluster = tour.app.clusters.list.first().expect("a cluster");
+        let card = &tour.app.nodes[cluster.members[0]];
+        (cluster.members.clone(), Point::new(card.x + card.width / 2.0, card.y + card.height / 2.0))
+    };
+    tour.right_click(tour.app.camera.to_screen(card));
+    let menu = tour.app.context_menu.as_ref().map(|menu| &menu.kind);
+    assert!(matches!(menu, Some(ContextMenuKind::Canvas { .. })), "a cluster right-clicked opens the board's menu");
+    assert!(members.iter().all(|m| tour.app.selected.contains(m)), "with the cluster selected");
+    tour.shot("the-menu-on-a-cluster");
+    tour.named(key::Named::Escape);
+    tour.send(Message::SelectNode(None));
     tour.chord(Modifiers::COMMAND, "0");
-    // Closer, where the cards are drawn rather than their topics, and the
-    // cells still are.
+    // Closer, where the cards are drawn rather than their topics.
     tour.app.camera.zoom_around(Point::new(720.0, 300.0), 0.5);
     tour.app.cache.clear();
     tour.shot("tidied-closer");
@@ -5020,23 +5051,51 @@ fn topic_cells() {
     tour.click_label("Large");
     tour.click_label("Layout direction");
     tour.shot("the-setting-large-still");
-    // Back to the middle size, and the board's joints as it zooms out.
-    tour.click_label("Medium");
-    tour.click_label("Layout direction");
+    // Back to the middle size, over the board fitted to the view: the cells
+    // show a moment at their new size, and go.
     tour.named(key::Named::Escape);
+    tour.chord(Modifiers::COMMAND, "0");
+    tour.send(Message::OpenSettingsAt(settings::Field::TopicCellSize));
+    tour.wait(Duration::from_millis(300));
+    let at = tour.label("Medium");
+    tour.move_to(at);
+    tour.press(mouse::Button::Left);
+    tour.deliver(vec![Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))]);
+    tour.wait(Duration::from_millis(800));
+    let mut shown = tour.strip("a-new-size-shown", Rectangle::new(Point::ORIGIN, VIEWPORT));
+    tour.frame(&mut shown, "held");
+    tour.save(shown, 1);
+    tour.settle();
+    tour.shot("a-new-size-gone");
+    tour.named(key::Named::Escape);
+    // Tidied, and the board's cells with the clusters as the tidy holds
+    // them, zoomed out; zoomed in past them, none.
     tour.palette("tidy clusters");
-    tour.redraw();
-    tour.wait(Duration::from_millis(3000));
     tour.chord(Modifiers::COMMAND, "0");
     tour.wheel(Point::new(720.0, 450.0), 2.0);
-    tour.redraw();
-    tour.wait(Duration::from_millis(2000));
-    tour.redraw();
-    tour.wait(Duration::from_millis(100));
-    tour.wheel(Point::new(720.0, 450.0), -1.0);
-    tour.redraw();
-    tour.wait(Duration::from_millis(150));
-    tour.shot("joints-zooming-out");
+    tour.shot("cells-with-the-clusters");
+    let on = tour.app.camera.to_screen(tour.app.clusters.list.first().expect("a cluster").bounds.center());
+    tour.app.camera.zoom_around(on, 0.6);
+    tour.app.cache.clear();
+    tour.shot("no-cells-among-the-cards");
+    // Each of the other shapes: the setting's sketch, tidied, and the board
+    // tidied in it, the cells held up by the tidy.
+    for (key, _, _) in crate::config::CLUSTER_GRID_SHAPES.into_iter().skip(1) {
+        tour.send(Message::OpenSettingsAt(settings::Field::TopicCells));
+        tour.send(Message::Settings(settings::Msg::Pick(settings::Field::TopicCells, key.to_owned())));
+        tour.settle();
+        tour.click_label("Layout direction");
+        tour.shot(&format!("the-setting-{key}"));
+        tour.named(key::Named::Escape);
+        tour.chord(Modifiers::COMMAND, "0");
+        tour.settle();
+        tour.send(Message::TidyTopics);
+        tour.wait(Duration::from_millis(900));
+        let mut held = tour.strip(&format!("tidied-{key}"), Rectangle::new(Point::ORIGIN, VIEWPORT));
+        tour.frame(&mut held, key);
+        tour.save(held, 1);
+        tour.settle();
+    }
 }
 
 const SCENES: &[(&str, fn())] = &[

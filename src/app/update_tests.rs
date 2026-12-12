@@ -4844,6 +4844,65 @@ fn tidying_the_selected_clusters_leaves_the_rest_where_they_are() {
     assert!(grid.claim(&rect(1)).iter().all(|cell| !others.contains(cell)), "it landed in a cell of its own");
 }
 
+/// A card selected alone isn't its cluster: the board's menu offers no
+/// selected clusters to tidy or gather, the palette says what it needs, and
+/// tidying the selection moves nothing. The whole cluster selected, it does.
+#[test]
+fn a_card_alone_is_not_its_cluster_selected() {
+    use thinkboard_core::fixtures::node;
+    let card = |id: &str, x: f32| CanvasNode { x, y: 170.0, width: 220.0, height: 80.0, ..node(id) };
+    // Two cards close enough to be one cluster, well off a cell's middle.
+    let mut app = app_with(vec![card("a", 130.0), card("b", 400.0)], vec![]);
+    app.config.cluster_grid = true;
+    app.clusters.list = vec![crate::cluster::Cluster {
+        bounds: Rectangle::new(Point::new(130.0, 170.0), Size::new(490.0, 80.0)),
+        text: String::new(),
+        font_size: 20.0,
+        image_id: None,
+        members: vec![0, 1],
+    }];
+    app.camera.zoom = 0.1;
+    let tidy = |app: &App| command::CommandId::TidySelectedTopics.unavailable(app);
+    app.selected = vec![1];
+    assert_eq!(app.cluster_menu_rows(), Some(false), "no selected clusters in the menu");
+    assert_eq!(tidy(&app), Some("Select a cluster first"));
+    let before: Vec<(f32, f32)> = app.nodes.iter().map(|n| (n.x, n.y)).collect();
+    send(&mut app, Message::TidySelectedTopics);
+    finish_layout(&mut app);
+    assert_eq!(app.nodes.iter().map(|n| (n.x, n.y)).collect::<Vec<_>>(), before, "nothing tidied");
+    app.selected = vec![0, 1];
+    assert_eq!(app.cluster_menu_rows(), Some(true));
+    assert_eq!(tidy(&app), None);
+    send(&mut app, Message::TidySelectedTopics);
+    finish_layout(&mut app);
+    assert_ne!(app.nodes.iter().map(|n| (n.x, n.y)).collect::<Vec<_>>(), before, "the cluster tidied");
+}
+
+/// The cells are hidden till they're wanted: a tidy shows them for a
+/// moment, fading in and out, as a new cell size does, and lets them go.
+#[test]
+fn the_cells_show_for_a_tidy_and_a_new_size_only() {
+    use std::time::{Duration, Instant};
+    use thinkboard_core::fixtures::node;
+    let mut app = app_with(vec![CanvasNode { x: 130.0, y: 170.0, width: 220.0, height: 80.0, ..node("a") }], vec![]);
+    let at = |app: &App, ms: u64| app.cells_shown(app.cells_flash.expect("a flash") + Duration::from_millis(ms));
+    assert_eq!(app.cells_shown(Instant::now()), 0.0, "hidden on a board just opened");
+    send(&mut app, Message::TidyTopics);
+    assert!(at(&app, 100) > 0.0 && at(&app, 100) < 1.0, "fading in");
+    assert_eq!(at(&app, 800), 1.0, "up for the tidy");
+    assert!(at(&app, 1800) > 0.0 && at(&app, 1800) < 1.0, "fading out");
+    assert_eq!(at(&app, 3000), 0.0, "and gone");
+    let since = app.cells_flash.expect("a flash");
+    assert!(app.cells_flashing(since + Duration::from_millis(2000)) && !app.cells_flashing(since + Duration::from_millis(3000)));
+    app.cells_flash = None;
+    send(&mut app, Message::Settings(settings::Msg::Pick(settings::Field::TopicCellSize, "large".to_owned())));
+    assert_eq!(app.config.cluster_cell_width, 3200.0);
+    assert_eq!(at(&app, 800), 1.0, "up for a new size");
+    app.cells_flash = None;
+    send(&mut app, Message::Settings(settings::Msg::Pick(settings::Field::AutoLayoutDirection, "TD".to_owned())));
+    assert!(app.cells_flash.is_none(), "not for another setting");
+}
+
 /// "Gather here" on a selection draws its clusters to the point, side by
 /// side, and leaves the rest where they are.
 #[test]

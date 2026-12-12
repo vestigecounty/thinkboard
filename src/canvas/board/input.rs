@@ -212,11 +212,8 @@ pub struct Interaction {
     /// ringed as it's hovered (`Board::draw_box_hover`).
     pub(super) box_hover: Option<BoxHover>,
     pub(super) box_left: Option<BoxHover>,
-    /// The topic cells' borders fading in or out (`Board::draw_cells`), and
-    /// the zoom last seen and when it last changed, which shows them a while.
+    /// The topic cells fading in or out (`Board::draw_cells`).
     pub(super) cells: super::cells::CellsFade,
-    pub(super) zoom_seen: f32,
-    pub(super) zoomed_at: Option<Instant>,
 }
 
 /// A scroll under way: a wheel's notches or a trackpad's swipe, with its
@@ -826,7 +823,23 @@ impl Board<'_> {
                 // A right-click on a node or a link offers Delete;
                 // on empty canvas it offers Add node / Paste.
                 let world = self.camera.to_world(position);
-                let message = if let Some(node) = self.hit_test(world) {
+                // Zoomed out to the clusters, neither a card nor a link is
+                // drawn, so neither is what's clicked, though one may lie
+                // under the pointer: it's the board's menu. On a cluster,
+                // with the cluster selected — as a press on it selects it,
+                // and a selection it's in is kept — so the menu's rows for
+                // the selected clusters are about this one.
+                let message = if self.show_clusters() {
+                    let select = self
+                        .cluster_at(world)
+                        .filter(|&cluster| !self.cluster_selected(cluster))
+                        .map(|cluster| self.clusters_selection(&[cluster]));
+                    Message::OpenContextMenu {
+                        screen: position,
+                        world,
+                        select,
+                    }
+                } else if let Some(node) = self.hit_test(world) {
                     Message::OpenNodeMenu {
                         screen: position,
                         node,
@@ -840,6 +853,7 @@ impl Board<'_> {
                     Message::OpenContextMenu {
                         screen: position,
                         world,
+                        select: None,
                     }
                 };
                 return Some(canvas::Action::publish(message).and_capture());

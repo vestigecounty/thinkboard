@@ -1,36 +1,58 @@
-//! Topic cells on the board (`core::cells`): each topic's cells outlined
-//! as one shape by its joints — a "Y" at each corner, fading out along the
-//! sides — the vacant ones left as open board; only once zoomed out,
-//! and only for a while: as a cluster is dragged, to see where it lands; as
-//! "Tidy clusters" flashes them; and as the board is zoomed, till a moment
-//! after it stops. They fade in and out, slowly, rather than blink.
+//! Topic cells on the board (`core::cells`): each topic's cells filled
+//! faintly as one shape, padded in from its edge, the vacant ones left as
+//! open board — only with the clusters, and only for a while: as a cluster
+//! is dragged, to see where it lands; as "Tidy clusters" seats them; and
+//! as their size is changed in Settings.
+//! Shown all the time, the honeycomb drew the eye from the clusters on it.
+//! They fade in and out, slowly, rather than blink.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use iced::widget::canvas::{Fill, Frame, Path, Style, fill, gradient};
-use iced::{Color, Point, Vector};
+use iced::widget::canvas::{Fill, Frame, Path, Style, fill};
+use iced::{Point, Vector};
 use thinkboard_core::cells;
 
 use super::{Board, fade};
 
-/// How long the borders take to fade in and out, in seconds, before the
+/// How long the cells take to fade in and out, in seconds, before the
 /// animation scale.
-pub(super) const CELLS_FADE_IN: f32 = 0.5;
-pub(super) const CELLS_FADE_OUT: f32 = 0.9;
-/// How long the borders stay after the zoom last changed.
-pub(super) const CELLS_AFTER_ZOOM: Duration = Duration::from_millis(600);
+pub const CELLS_FADE_IN: f32 = 0.5;
+pub const CELLS_FADE_OUT: f32 = 0.9;
 
-/// A joint's arms' layers, widest first, as (width in px, share of their
-/// strength): a thin line, feathered out to its widest.
-const FEATHER: [(f32, f32); 3] = [(3.5, 0.25), (2.0, 0.35), (1.0, 0.6)];
-/// How long a joint's arms are, as a share of a cell's side — the rest of
-/// the side left out — and how strong, at the corner, where all three
-/// layers lie over each other; they fade out along their length.
-const JOINT_ARM: f32 = 0.22;
-const JOINT_STRENGTH: f32 = 0.35;
+/// How far shown the cells are `t` seconds into a flash held up for `hold`
+/// seconds — a tidy's, or a new size's — faded in and out over `fade`, as a
+/// drag's are. Worked out from the clock alone, by the app, rather than
+/// faded by the board's own redraws: under the settings form, where a size
+/// is chosen, the board has none.
+pub fn cells_flash(t: f32, hold: f32, fade: (f32, f32)) -> f32 {
+    let ease = |x: f32| {
+        let x = x.clamp(0.0, 1.0);
+        x * x * (3.0 - 2.0 * x)
+    };
+    ease(t / fade.0).min(1.0 - ease((t - hold) / fade.1))
+}
 
-/// The borders fading toward shown or hidden: from where they were when
-/// the way they're going last changed.
+/// How far a shape's fill stands in from its cells' edges, and how round its
+/// corners are, in screen px: the same at any zoom.
+const PADDING: f32 = 6.0;
+const CORNER: f32 = 8.0;
+/// How strong the fill is: fainter than lines were, a fill being so much
+/// more of the board.
+const FILL: f32 = 0.08;
+
+/// The taken cells' shapes in world units, padded, and what they were
+/// worked out for. A flash or a drag's fade draws them on every frame, and
+/// the board's scene cache, cleared by a pan, can't hold them; along a
+/// spiral, they take a millisecond or two at 800 cards.
+pub struct CellShapes {
+    grid: cells::Cells,
+    padding: f32,
+    claimed: Vec<Vec<cells::Bounds>>,
+    outlines: Vec<Vec<(f32, f32)>>,
+}
+
+/// The cells fading toward shown or hidden: from where they were when the
+/// way they're going last changed.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CellsFade {
     since: Option<Instant>,
@@ -64,67 +86,76 @@ impl CellsFade {
 }
 
 impl Board<'_> {
-    /// How long the borders' fades take here, in and out.
+    /// How long the cells' fades take here, in and out.
     pub(super) fn cells_fade_secs(&self) -> (f32, f32) {
         (self.config.anim_secs(CELLS_FADE_IN), self.config.anim_secs(CELLS_FADE_OUT))
     }
 
-    /// The taken cells in view: each shape's outline, every side once, as a
-    /// thin line feathered at its edges, `strength` of the way in — once
-    /// zoomed out, as the cells always are.
+    /// The taken cells, each shape's cells filled faintly as one, padded in
+    /// from its edge, `strength` of the way in — the drag's fade or the
+    /// app's flash, whichever is further — and only as far as the clusters
+    /// are shown, fading with them as the board zooms in. Padded, two shapes
+    /// side by side read as two. Drawn uncached, as they fade frame by
+    /// frame, and only while they do or are up; their shapes are kept from
+    /// frame to frame till a card moves ([`CellShapes`]).
     pub(super) fn draw_cells(&self, frame: &mut Frame, strength: f32) {
         let Some(grid) = self.config.topic_grid() else {
             return;
         };
-        let (zoom, window) = (self.camera.zoom, self.camera.viewport);
-        let shown = grid.shown(zoom, window.width) * strength * self.scene_alpha();
+        let zoom = self.camera.zoom;
+        let shown = strength * self.cluster_weight() * grid.legible(zoom) * self.scene_alpha();
         if shown <= 0.0 {
             return;
         }
-        let corner = self.camera.to_world(Point::ORIGIN);
-        let view = (corner.x, corner.y, window.width / zoom, window.height / zoom);
-        let claimed = cells::topics(self.nodes, self.edges).claimed(self.nodes);
-        let screen = |(x, y): (f32, f32)| self.camera.to_screen(Point::new(x, y));
-        // A "Y" at each corner of a shape's outline, each arm fading out
-        // along its side. Each arm is its own fill, for its fade, so each
-        // keeps to its third of the turn round the corner — a wedge between
-        // its neighbours' — or where they overlapped the corner would show
-        // twice.
-        let arms: Vec<(Point, Point)> = grid
-            .joints(&grid.lines(&claimed, view), JOINT_ARM)
-            .into_iter()
-            .map(|(a, b)| (screen(a), screen(b)))
-            .collect();
-        for (width, share) in FEATHER {
-            let half = width / 2.0;
-            let ink = fade(self.theme.text_muted, JOINT_STRENGTH * share * shown);
-            for &(at, tip) in &arms {
-                let along = tip - at;
-                let length = along.x.hypot(along.y);
-                if length < 0.01 {
-                    continue;
-                }
-                let (way, across) = (along * (1.0 / length), Vector::new(-along.y, along.x) * (half / length));
-                // Where the band's edges meet the wedge's, a sixth of a
-                // turn either side of the arm.
-                let turn = |v: Vector, angle: f32| {
-                    Vector::new(v.x * angle.cos() - v.y * angle.sin(), v.x * angle.sin() + v.y * angle.cos())
-                };
-                let reach = half / (std::f32::consts::FRAC_PI_3).sin();
-                let arm = Path::new(|p| {
-                    p.move_to(at);
-                    p.line_to(at + turn(way, std::f32::consts::FRAC_PI_3) * reach);
-                    p.line_to(tip + across);
-                    p.line_to(tip - across);
-                    p.line_to(at + turn(way, -std::f32::consts::FRAC_PI_3) * reach);
-                    p.close();
-                });
-                let fading = gradient::Linear::new(at, tip)
-                    .add_stop(0.0, ink)
-                    .add_stop(0.4, Color { a: ink.a * 0.75, ..ink })
-                    .add_stop(1.0, Color { a: 0.0, ..ink });
-                frame.fill(&arm, Fill { style: Style::Gradient(fading.into()), rule: fill::Rule::NonZero });
-            }
+        // From the clusters the board has, not grouped again: this is drawn
+        // on every frame of a pan or a zoom (`cells::topics_of`).
+        let groups = self.clusters.iter().map(|c| ((c.bounds.x, c.bounds.y, c.bounds.width, c.bounds.height), c.members.as_slice()));
+        let claimed = cells::topics_of(self.nodes, groups, self.cluster_links).claimed(self.nodes);
+        let padding = PADDING / zoom;
+        let mut kept = self.cache.cells.borrow_mut();
+        if !kept.as_ref().is_some_and(|kept| kept.grid == grid && kept.padding == padding && kept.claimed == claimed) {
+            let outlines = grid.regions(&claimed).iter().flat_map(|region| grid.outline(region, padding)).collect();
+            *kept = Some(CellShapes { grid, padding, claimed, outlines });
         }
+        let outlines = &kept.as_ref().expect("just kept").outlines;
+        let screen = |&(x, y): &(f32, f32)| self.camera.to_screen(Point::new(x, y));
+        let shapes = Path::new(|p| {
+            for outline in outlines {
+                let corners: Vec<Point> = outline.iter().map(screen).collect();
+                rounded(p, &corners, CORNER);
+            }
+        });
+        // One fill for them all: a hole's outline runs the other way round,
+        // and leaves it unfilled.
+        frame.fill(
+            &shapes,
+            Fill { style: Style::Solid(fade(self.theme.text_muted, FILL * shown)), rule: fill::Rule::NonZero },
+        );
     }
+}
+
+/// A closed loop through `corners`, each rounded — the round starting no
+/// further from its corner than the middle of either side beside it, or two
+/// rounds would overlap, and a round would start behind where the last one
+/// ended: the line doubled back to it, a sliver. A round starts `r / tan(θ/2)`
+/// from a corner of angle `θ`, so a sharp corner is rounded less — a
+/// spiral's middle cell has one of 57°, and its sides are short pieces of
+/// its curve.
+pub fn rounded(p: &mut iced::widget::canvas::path::Builder, corners: &[Point], radius: f32) {
+    let n = corners.len();
+    if n < 3 {
+        return;
+    }
+    let middle = |a: Point, b: Point| a + (b - a) * 0.5;
+    let length = |v: Vector| v.x.hypot(v.y);
+    p.move_to(middle(corners[n - 1], corners[0]));
+    for i in 0..n {
+        let (before, at, after) = (corners[(i + n - 1) % n], corners[i], corners[(i + 1) % n]);
+        let (back, on) = (before - at, after - at);
+        let (a, b) = (length(back), length(on));
+        let half_angle = ((back.x * on.x + back.y * on.y) / (a * b).max(f32::EPSILON)).clamp(-1.0, 1.0).acos() / 2.0;
+        let r = radius.min(a.min(b) / 2.0 * half_angle.tan());
+        p.arc_to(at, middle(at, after), r.max(0.0));
+    }
+    p.close();
 }

@@ -277,7 +277,9 @@ pub(crate) enum Message {
     ScrollNodeBy { id: String, by: f32 },
     AddEdge { from: usize, side: &'static str, to: usize, to_side: &'static str },
     CreateConnectedNode { from: usize, side: &'static str, world: Point },
-    OpenContextMenu { screen: Point, world: Point },
+    /// The board's menu, for `world`; with `select`, the selection made
+    /// first — the cluster right-clicked at the cluster view.
+    OpenContextMenu { screen: Point, world: Point, select: Option<Vec<usize>> },
     OpenNodeMenu { screen: Point, node: usize },
     OpenLinkMenu { screen: Point, edge: usize },
     CloseContextMenu,
@@ -831,8 +833,8 @@ struct App {
     picker_anim: Option<Instant>,
     /// In-progress auto-layout animation easing nodes to new positions.
     layout_anim: Option<LayoutAnim>,
-    /// When "Tidy clusters" last flashed the topic cells' borders, while they
-    /// show (`app::topics`).
+    /// When "Tidy clusters", or a new cell size, last showed the topic cells,
+    /// while it holds them up (`app::topics`).
     cells_flash: Option<Instant>,
     /// Undo/redo history of document snapshots. Every change to the document
     /// records an entry — a drag or resize one for the whole gesture, a new
@@ -1302,7 +1304,13 @@ impl App {
             }
 
             // --- Context menus ---
-            Message::OpenContextMenu { screen, world } => {
+            Message::OpenContextMenu { screen, world, select } => {
+                if let Some(select) = select {
+                    self.inertia = None;
+                    self.selected = select;
+                    self.selected_edge = None;
+                    self.cache.clear();
+                }
                 self.context_menu = Some(ContextMenu {
                     screen,
                     kind: ContextMenuKind::Canvas { world },
@@ -2802,12 +2810,12 @@ impl App {
             self.cache.clear();
         }
 
-        // Auto-layout: ease each node from its old to its new position.
-        // The tidy's hold on the cells' borders, let go once it's over.
-        if self.cells_flash.is_some() && !self.cells_flash_held(now) {
+        // A flash of the cells, let go once it's faded.
+        if self.cells_flash.is_some() && !self.cells_flashing(now) {
             self.cells_flash = None;
         }
 
+        // Auto-layout: ease each node from its old to its new position.
         let layout_done = if let Some(anim) = &self.layout_anim {
             let t = (now.duration_since(anim.started).as_secs_f32()
                 / self.config.anim_secs(LAYOUT_ANIM))

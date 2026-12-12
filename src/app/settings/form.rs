@@ -482,15 +482,18 @@ fn canvas_tab(app: &App, look: Look) -> Vec<Element<'_, Message>> {
             .control(grid)
             .desc("Also on the canvas right-click menu.")
             .build(app, look),
+        // Off, or on in one of its shapes: one row, as the switch and the
+        // shape were two that only made sense together.
         setting(Field::TopicCells)
-            .control(switch(look, Field::TopicCells, c.cluster_grid, true))
+            .control(segments(look, Field::TopicCells, crate::config::CLUSTER_GRIDS, c.cluster_grid_choice(), true))
             .desc("Keeps a large board tidy by guiding clusters of cards into a grid. \"Tidy clusters\" in the command palette puts them all in place.")
             .wide(
-                // Small, to the right, and playing only while one of its two
+                // Small, to the right, and playing only while one of its
                 // rows is selected: elsewhere it holds still, tidied.
                 container(
                     canvas::Canvas::new(CellsSketch {
-                        width: c.cluster_cell_width,
+                        // Off, in the shape it comes back in.
+                        grid: thinkboard_core::cells::Cells::shaped(c.cluster_cell_width, c.cluster_shape()),
                         look,
                         playing: c.animation_scale > 0.0
                             && matches!(app.settings_focus, Some(Field::TopicCells | Field::TopicCellSize)),
@@ -516,11 +519,12 @@ fn canvas_tab(app: &App, look: Look) -> Vec<Element<'_, Message>> {
                 row
             };
             // Greyed while there's no grid to size, and says what it waits
-            // on, with the way to it — as double-click does.
+            // on, with the way to it — as double-click does: back on in the
+            // shape it had.
             if c.cluster_grid {
                 row
             } else {
-                let on = Message::Settings(Msg::Toggle(Field::TopicCells, true));
+                let on = Message::Settings(Msg::Pick(Field::TopicCells, c.cluster_grid_shape.clone()));
                 row.enabled(false).note(
                     row![quiet(look, "Needs the cluster grid on."), link(look, "Turn it on", on)].align_y(Alignment::Center),
                 )
@@ -1897,12 +1901,13 @@ type SketchCluster = (&'static [(f32, f32, f32, f32)], &'static [(usize, usize)]
 /// Topic cells in miniature: a honeycomb fading out toward its edges, and a
 /// few clusters of cards gliding from where they were left into cells,
 /// their cells outlined as they land — tidied by the board's own rule
-/// (`Cells::tidy`), at the size chosen, so a bigger cell takes more in and a
-/// smaller one gives the chain two. Played from the start while one of its
-/// rows is selected, and held still, tidied, otherwise.
+/// (`Cells::tidy`), at the size and in the shape chosen, so a bigger cell
+/// takes more in and a smaller one gives the chain two. Played from the
+/// start while one of its rows is selected, and held still, tidied,
+/// otherwise.
 struct CellsSketch {
-    /// The cells' width on the board.
-    width: f32,
+    /// The cells as they are on the board.
+    grid: thinkboard_core::cells::Cells,
     look: Look,
     playing: bool,
 }
@@ -1964,9 +1969,9 @@ impl canvas::Program<Message> for CellsSketch {
         use thinkboard_core::cells::{Bounds, Cells};
         let look = self.look;
         let mut frame = Frame::new(renderer, bounds.size());
-        let across = (SKETCH_CELL * self.width / 3200.0).clamp(8.0, 140.0);
+        let across = (SKETCH_CELL * self.grid.width / crate::config::MEDIUM_CELL).clamp(8.0, 140.0);
         // The board's margin, at the sketch's scale.
-        let grid = Cells::new(across).with_margin(thinkboard_core::cells::MARGIN * across / self.width);
+        let grid = Cells::shaped(across, self.grid.shape).with_margin(thinkboard_core::cells::MARGIN * across / self.grid.width);
         // The sketch's middle is a cell's.
         let middle = Point::new(bounds.width / 2.0, bounds.height / 2.0);
         let origin = grid.center((0, 0));
@@ -2002,34 +2007,29 @@ impl canvas::Program<Message> for CellsSketch {
             .zip(&offsets)
             .map(|(cards, &(dx, dy))| cards.iter().map(|&(x, y, w, h)| (x + dx, y + dy, w, h)).collect())
             .collect();
-        // A joint's arm, fading out toward its tip.
-        // `edge` is how much the edges fade it: the faint field all the way,
-        // the clusters' cells less, so a large one's far corners still show.
-        let arm = |frame: &mut Frame, (a, b): (Point, Point), ink: Color, strength: f32, width: f32, edge: f32| {
-            let ink = Color { a: ink.a * strength * (1.0 - edge * (1.0 - fade(a))), ..ink };
-            let fading = canvas::gradient::Linear::new(a, b)
-                .add_stop(0.0, ink)
-                .add_stop(0.4, Color { a: ink.a * 0.75, ..ink })
-                .add_stop(1.0, Color { a: 0.0, ..ink });
-            let line = Pen::line(a, b);
-            frame.stroke(&line, Stroke { style: canvas::Style::Gradient(fading.into()), ..Stroke::default().with_width(width) });
+        // A shape of cells, filled as the board fills a cluster's: padded in
+        // from its edge, its corners rounded. `edge` is how much the
+        // sketch's edges fade it: the faint field all the way, the clusters'
+        // cells less, so a large one's far corners still show.
+        let padding = (across * 0.06).max(1.5);
+        let fill = |frame: &mut Frame, cells: &[thinkboard_core::cells::Cell], ink: Color, strength: f32, edge: f32| {
+            for outline in grid.outline(cells, padding) {
+                let corners: Vec<Point> = outline.into_iter().map(screen).collect();
+                let n = corners.len() as f32;
+                let middle = corners.iter().fold(Point::ORIGIN, |m, c| Point::new(m.x + c.x / n, m.y + c.y / n));
+                let ink = Color { a: ink.a * strength * (1.0 - edge * (1.0 - fade(middle))), ..ink };
+                // Rounded as the board rounds them.
+                let path = Pen::new(|p| crate::canvas::board::rounded(p, &corners, (padding * 1.5).min(4.0)));
+                frame.fill(&path, ink);
+            }
         };
-        // The honeycomb, as the board draws a cluster's cells: a "Y" at each
-        // corner, fading out along the sides.
-        let every: Vec<thinkboard_core::cells::Line> = grid
-            .under(view)
-            .into_iter()
-            .flat_map(|cell| {
-                let corners = grid.corners(cell);
-                (0..6).map(move |i| (corners[i], corners[(i + 1) % 6]))
-            })
-            .collect();
-        for (a, b) in grid.joints(&every, 0.22) {
-            arm(&mut frame, (screen(a), screen(b)), look.muted, 0.6, 1.0, 1.0);
+        // The honeycomb, each cell faintly, as if every one were taken.
+        for cell in grid.under(view) {
+            fill(&mut frame, &[cell], look.muted, 0.06, 1.0);
         }
         if outlined > 0.0 {
-            for (a, b) in grid.joints(&grid.lines(&placed, view), 0.3) {
-                arm(&mut frame, (screen(a), screen(b)), look.text, 0.9 * outlined, 1.4, 0.4);
+            for region in grid.regions(&placed) {
+                fill(&mut frame, &region, look.text, 0.14 * outlined, 0.4);
             }
         }
         if shown > 0.0 {

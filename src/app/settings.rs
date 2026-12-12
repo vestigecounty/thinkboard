@@ -291,7 +291,7 @@ impl Field {
             Field::SnapToGrid => "Snap to grid",
             Field::SnapGridSize => "Grid spacing",
             Field::TopicCells => "Cluster grid",
-            Field::TopicCellSize => "Grid size",
+            Field::TopicCellSize => "Cluster grid size",
             Field::AutoLayout => "Auto-layout when adding a linked card",
             Field::AutoLayoutDirection => "Layout direction",
             Field::ZoomSpeed => "Zoom speed",
@@ -340,9 +340,10 @@ impl Field {
         use Field::*;
         match self {
             SummonGesture | DismissOnBackgroundClick | DoubleClickAddsCard | PersistAcrossSpaces | Windowed
-            | CheckForUpdates | TrayIconMonochrome | CenterCardText | CardScrollbars | SnapToGrid | TopicCells | AutoLayout | AiThinking
+            | CheckForUpdates | TrayIconMonochrome | CenterCardText | CardScrollbars | SnapToGrid | AutoLayout | AiThinking
             | RasterizeText => Kind::Switch,
-            OverlayBackdrop | LinkStyle | ArrowTip | TopicCellSize | AutoLayoutDirection | AiProvider | AiCardColor => {
+            OverlayBackdrop | LinkStyle | ArrowTip | TopicCells | TopicCellSize | AutoLayoutDirection | AiProvider
+            | AiCardColor => {
                 Kind::Choice
             }
             Theme | Font | AiModel => Kind::Picker,
@@ -373,7 +374,7 @@ impl Field {
             Field::ColoredCardOpacity => "colour color transparency",
             Field::MaxCardWidth => "card width size",
             Field::SnapToGrid => "grid align",
-            Field::TopicCells => "topic topics cells hexagon honeycomb tidy slots organize",
+            Field::TopicCells => "topic topics cells hexagon honeycomb square grid bricks spiral shape tidy slots organize",
             Field::TopicCellSize => "topic cells cluster hexagon honeycomb big small large width",
             Field::AutoLayout => "layout arrange",
             Field::AutoLayoutDirection => "layout direction flow",
@@ -436,6 +437,10 @@ impl App {
             Field::TopicCellSize => crate::config::TOPIC_CELL_SIZES
                 .into_iter()
                 .map(|(key, label, _)| choice(label, Msg::Pick(field, key.to_owned()), c.topic_cell_size() == key, ""))
+                .collect(),
+            Field::TopicCells => crate::config::CLUSTER_GRIDS
+                .into_iter()
+                .map(|(key, label)| choice(label, Msg::Pick(field, key.to_owned()), c.cluster_grid_choice() == key, ""))
                 .collect(),
             Field::AutoLayoutDirection => [("LR", "Left to right", "horizontal"), ("TD", "Top down", "vertical")]
                 .into_iter()
@@ -506,7 +511,7 @@ impl Field {
             Field::MaxCardWidth => moved(c.max_card_width, d.max_card_width),
             Field::SnapToGrid => c.snap_to_grid != d.snap_to_grid,
             Field::SnapGridSize => moved(c.snap_grid_size, d.snap_grid_size),
-            Field::TopicCells => c.cluster_grid != d.cluster_grid,
+            Field::TopicCells => c.cluster_grid_choice() != d.cluster_grid_choice(),
             Field::TopicCellSize => moved(c.cluster_cell_width, d.cluster_cell_width),
             Field::AutoLayout => c.auto_layout != d.auto_layout,
             Field::AutoLayoutDirection => c.auto_layout_direction != d.auto_layout_direction,
@@ -624,7 +629,7 @@ pub(crate) fn apply(config: &mut Config, field: Field, value: Value) {
                 .to_owned();
         }
         (Field::SnapToGrid, Value::Bool(b)) => config.snap_to_grid = b,
-        (Field::TopicCells, Value::Bool(b)) => config.cluster_grid = b,
+        (Field::TopicCells, Value::Text(key)) => config.set_cluster_grid(&key),
         (Field::TopicCellSize, Value::Text(key)) => {
             if let Some(&(_, _, width)) = crate::config::TOPIC_CELL_SIZES.iter().find(|&&(k, _, _)| k == key) {
                 config.cluster_cell_width = width;
@@ -985,6 +990,12 @@ impl App {
             }
             // Turned on, it asks now rather than tomorrow.
             Field::CheckForUpdates => self.check_for_updates(),
+            // The cells, hidden till they're wanted, show for a moment at
+            // their new size or in their new shape, as a tidy shows them.
+            Field::TopicCells | Field::TopicCellSize => {
+                self.cells_flash = Some(std::time::Instant::now());
+                Task::none()
+            }
             _ => Task::none(),
         };
         Task::batch([backdrop, previews, effect])
@@ -1053,7 +1064,6 @@ impl App {
             Field::AiThinking => c.ai_thinking,
             Field::Windowed => c.windowed,
             Field::SnapToGrid => c.snap_to_grid,
-            Field::TopicCells => c.cluster_grid,
             Field::AutoLayout => c.auto_layout,
             _ => false,
         }
@@ -1336,15 +1346,34 @@ mod tests {
     #[test]
     fn a_grid_size_is_one_of_three_or_the_files_own() {
         let mut c = Config::default();
-        assert!(!c.cluster_grid, "off till asked for");
+        assert!(c.cluster_grid, "on till turned off");
         assert_eq!(c.topic_cell_size(), "medium");
         apply(&mut c, Field::TopicCellSize, Value::Text("large".to_owned()));
-        assert_eq!(c.cluster_cell_width, 6400.0);
+        assert_eq!(c.cluster_cell_width, 3200.0);
         assert!(Field::TopicCellSize.modified(&c));
         // Set by hand: none of the three, and kept.
         c.cluster_cell_width = 2800.0;
         c.sanitize();
         assert_eq!((c.topic_cell_size(), c.cluster_cell_width), ("", 2800.0));
+    }
+
+    #[test]
+    fn the_cluster_grid_is_off_or_one_of_four_shapes() {
+        use thinkboard_core::cells::Shape;
+        let mut c = Config::default();
+        assert_eq!(c.topic_grid().map(|grid| grid.shape), Some(Shape::Hexagons));
+        apply(&mut c, Field::TopicCells, Value::Text("spiral".to_owned()));
+        assert_eq!(c.topic_grid().map(|grid| grid.shape), Some(Shape::Spiral));
+        assert!(Field::TopicCells.modified(&c));
+        // Off, and on again in the shape it had.
+        apply(&mut c, Field::TopicCells, Value::Text("off".to_owned()));
+        assert_eq!((c.topic_grid(), c.cluster_grid_choice()), (None, "off"));
+        c.cluster_grid = true;
+        assert_eq!(c.cluster_grid_choice(), "spiral");
+        // Unheard of: back to hexagons.
+        c.cluster_grid_shape = "triangles".to_owned();
+        c.sanitize();
+        assert_eq!(c.cluster_grid_shape, "hexagons");
     }
 
     #[test]

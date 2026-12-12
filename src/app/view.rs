@@ -192,7 +192,7 @@ impl App {
             switching: self.visits.strip.is_some(),
             context_menu: self.context_menu.is_some(),
             show_fps: self.show_fps,
-            cells_flash: self.cells_flash_held(std::time::Instant::now()),
+            cells_flash: self.cells_shown(std::time::Instant::now()),
             spawning: &self.spawning,
             text_snapshots: &self.rasters.text,
             staging_snapshots: &self.rasters.staging,
@@ -510,17 +510,16 @@ impl App {
                 // middle.
                 let mut items = column![item(None, "Add card", Message::CreateNode { world: self.topic_spot(world) })];
                 // Zoomed out to the clusters, with the grid on, they can be
-                // tidied from here, where they're being looked at.
-                if self.config.cluster_grid && !self.clusters.list.is_empty() && self.camera.zoom < self.config.cluster_zoom {
-                    items = items.push(item(None, "Tidy clusters", Message::TidyTopics));
-                    // Gathered toward where the menu was asked for: the
-                    // selected clusters, when there are, or all of them.
-                    let selected = !self.selected.is_empty();
-                    if selected {
-                        items = items.push(item(None, "Tidy selected clusters", Message::TidySelectedTopics));
-                    }
-                    let gather = if selected { "Gather selected clusters" } else { "Gather clusters" };
-                    items = items.push(item(None, gather, Message::GatherTopics { selected, at: Some(world) }));
+                // tidied from here, where they're being looked at: the
+                // selected clusters, when there are, or else all of them —
+                // never both offered, the selection being what's meant.
+                // Gathered toward where the menu was asked for.
+                if let Some(selected) = self.cluster_menu_rows() {
+                    let (tidy, gather) = cluster_menu_words(selected);
+                    let tidied = if selected { Message::TidySelectedTopics } else { Message::TidyTopics };
+                    items = items
+                        .push(item(None, tidy, tidied))
+                        .push(item(None, gather, Message::GatherTopics { selected, at: Some(world) }));
                 }
                 items
                     .push(sep())
@@ -529,7 +528,7 @@ impl App {
                     .push(item(Some(self.config.snap_to_grid), "Snap to grid", Message::ToggleSnap))
                     .push(sep())
                     .push(item(None, "Paste", Message::Paste { world }))
-                    .width(Length::Fixed(200.0))
+                    .width(Length::Fixed(self.board_menu_width()))
                     .spacing(4)
                     .into()
             }
@@ -1004,8 +1003,8 @@ impl App {
     /// taken off — so a long model name is cut, and not whether it's free.
     pub(super) fn ask_ai_menu_words(&self) -> String {
         let label = self.ask_ai_label();
-        let room = self.node_menu_width() - 24.0 - chrome::ui_width("Ask AI", 14.0) - 2.0 * 8.0;
-        chrome::fit_line(&label.what, label.after(), 12.0, room)
+        let room = self.node_menu_width() - 24.0 - chrome::ui_width("Ask AI", 14.0, &self.theme) - 2.0 * 8.0;
+        chrome::fit_line(&label.what, label.after(), 12.0, room, &self.theme)
     }
 
     /// Width of the node context menu: the swatch row (default + presets +
@@ -1020,6 +1019,31 @@ impl App {
             .is_some_and(|e| !NODE_PALETTE.contains(&e));
         let count = NODE_PALETTE.len() + has_extra as usize + 2;
         count as f32 * SW + (count - 1) as f32 * GAP + 24.0
+    }
+
+    /// Whether the board's menu offers the cluster grid's rows — at the
+    /// cluster view, with the grid on — and if so, whether they're the
+    /// selected clusters' rather than all of them: only with a cluster
+    /// selected, not a card of one. One place, as the menu, its size and a
+    /// recording of it all ask.
+    pub(super) fn cluster_menu_rows(&self) -> Option<bool> {
+        (self.config.cluster_grid && !self.clusters.list.is_empty() && self.camera.zoom < self.config.cluster_zoom)
+            .then(|| self.cluster_chosen())
+    }
+
+    /// Width of the board's menu: 200, or wider for a row that wouldn't fit
+    /// on one line — measured in the theme's face, which may be wider than
+    /// the system's, past its box's column and the gap after it, the row's
+    /// padding, and a pixel either side for iced's shaping, which places a
+    /// glyph a hair from ours. Shared by the menu and `context_menu_size`.
+    pub(super) fn board_menu_width(&self) -> f32 {
+        let clusters = self.cluster_menu_rows().map(cluster_menu_words);
+        let widest = ["Add card", "Auto-layout", "Snap to grid", "Paste"]
+            .into_iter()
+            .chain(clusters.into_iter().flat_map(|(tidy, gather)| [tidy, gather]))
+            .map(|label| chrome::ui_width(label, 14.0, &self.theme))
+            .fold(0.0, f32::max);
+        (widest + 15.0 + 8.0 + 24.0 + 2.0).ceil().max(200.0)
     }
 
     /// Approximate on-screen size of the open context menu, used only to keep
@@ -1045,8 +1069,12 @@ impl App {
             return Size::ZERO;
         };
         let (width, height) = match menu.kind {
-            // Add node, three toggles, Paste — a rule between each.
-            ContextMenuKind::Canvas { .. } => (200.0, column(None, 5, 4)),
+            // Add card, two toggles, Paste, a rule between each — and the
+            // cluster grid's two under Add card when it offers them.
+            ContextMenuKind::Canvas { .. } => {
+                let clusters = if self.cluster_menu_rows().is_some() { 2 } else { 0 };
+                (self.board_menu_width(), column(None, 5 + clusters, 4))
+            }
             ContextMenuKind::Node => {
                 // Counted off the same conditions `node_menu` builds from:
                 // under the colour row (24px swatches + [6,12] padding), Ask AI,
@@ -1200,3 +1228,12 @@ fn caption_key_binding(
     editor_key_binding(key_press)
 }
 
+/// The board menu's cluster rows' words: the selected clusters', or all of
+/// them — the rows themselves and the menu's width both read them.
+fn cluster_menu_words(selected: bool) -> (&'static str, &'static str) {
+    if selected {
+        ("Tidy selected clusters", "Gather selected clusters")
+    } else {
+        ("Tidy clusters", "Gather clusters")
+    }
+}

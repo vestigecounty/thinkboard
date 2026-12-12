@@ -21,7 +21,34 @@ use serde_json::Value;
 /// The topic cell sizes the settings offer, as (key, label, width): half
 /// and twice the middle one, far enough apart to tell from each other.
 pub const TOPIC_CELL_SIZES: [(&str, &str, f32); 3] =
-    [("small", "Small", 1600.0), ("medium", "Medium", 3200.0), ("large", "Large", 6400.0)];
+    [("small", "Small", MEDIUM_CELL / 2.0), ("medium", "Medium", MEDIUM_CELL), ("large", "Large", MEDIUM_CELL * 2.0)];
+/// The middle cell size, and the default: small enough that a cluster of
+/// any size takes a few cells side by side. Tidied, those sit as well as
+/// one cluster alone in a cell does, and leave less empty board round them
+/// than cells sized to hold a whole cluster each, which was the default
+/// once, at twice this.
+pub const MEDIUM_CELL: f32 = 1600.0;
+/// The cluster grid as the settings offer it, one row: off, or on in one of
+/// its shapes, as (key, label). The file keeps the two apart —
+/// `cluster_grid` and `cluster_grid_shape` — so a grid turned off and on
+/// again comes back in the shape it had.
+pub const CLUSTER_GRIDS: [(&str, &str); 5] = [
+    ("off", "Off"),
+    (CLUSTER_GRID_SHAPES[0].0, CLUSTER_GRID_SHAPES[0].1),
+    (CLUSTER_GRID_SHAPES[1].0, CLUSTER_GRID_SHAPES[1].1),
+    (CLUSTER_GRID_SHAPES[2].0, CLUSTER_GRID_SHAPES[2].1),
+    (CLUSTER_GRID_SHAPES[3].0, CLUSTER_GRID_SHAPES[3].1),
+];
+/// The cluster grid's shapes, as (key, label, shape).
+pub const CLUSTER_GRID_SHAPES: [(&str, &str, thinkboard_core::cells::Shape); 4] = {
+    use thinkboard_core::cells::Shape;
+    [
+        ("hexagons", "Hexagons", Shape::Hexagons),
+        ("grid", "Grid", Shape::Squares),
+        ("bricks", "Bricks", Shape::Bricks),
+        ("spiral", "Spiral", Shape::Spiral),
+    ]
+};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -244,15 +271,25 @@ pub struct Config {
     /// Grid spacing / snap distance in world px: a node's position rounds to the
     /// nearest multiple of this. Also the spacing of the revealed snap dots.
     pub snap_grid_size: f32,
-    /// Whether the board has the cluster grid (`core::cells`): large hexagons
-    /// a cluster each, their joints shown once zoomed out, a card added from
-    /// the menu in a vacant one starting in its middle, and "Tidy clusters"
-    /// moving clusters into them. A prototype.
+    /// Whether the board has the cluster grid (`core::cells`): cells a
+    /// cluster takes a few of, taken ones shaded while a cluster is dragged
+    /// or tidied, once zoomed out, a card
+    /// added from the menu in a vacant one starting in its middle, and
+    /// "Tidy clusters" moving clusters into them. On unless turned off: the
+    /// cluster view is ours, laid over what Obsidian has, so changing it
+    /// changes nothing in the file a cluster isn't moved in.
     pub cluster_grid: bool,
     /// A grid cell's width, side to side, in world units: a regular
-    /// hexagon, as tall as that over cos 30°. The form offers three sizes
-    /// ([`TOPIC_CELL_SIZES`]); any other is this file's to set.
+    /// hexagon, as tall as that over cos 30°; a square, or a brick, as tall
+    /// as it's wide; a spiral's band, its cells a square's area. The form
+    /// offers three sizes ([`TOPIC_CELL_SIZES`]); any other is this file's
+    /// to set.
     pub cluster_cell_width: f32,
+    /// The grid's cells' shape, by its key in [`CLUSTER_GRID_SHAPES`]:
+    /// hexagons, a grid of squares — each cluster tidied into its cells'
+    /// top-left corner — bricks, or a spiral wound out from the board's
+    /// origin.
+    pub cluster_grid_shape: String,
 
     // --- AI ---
     /// OpenAI-compatible API base URL (e.g. LM Studio's local server). The
@@ -360,8 +397,9 @@ impl Default for Config {
             pan_on_fractional_scroll: true,
             snap_to_grid: false,
             snap_grid_size: 20.0,
-            cluster_grid: false,
-            cluster_cell_width: 3200.0,
+            cluster_grid: true,
+            cluster_cell_width: MEDIUM_CELL,
+            cluster_grid_shape: "hexagons".to_owned(),
 
             ai_url: String::new(), // "Off" by default — no endpoint, private
 
@@ -712,6 +750,38 @@ impl Config {
         overlay && self.dismiss_on_background_click
     }
 
+    /// Which of [`TOPIC_CELL_SIZES`] the topic cells are, by its key; empty
+    /// for a width set by hand in the file.
+    pub fn topic_cell_size(&self) -> &'static str {
+        TOPIC_CELL_SIZES.iter().find(|&&(_, _, width)| width == self.cluster_cell_width).map_or("", |&(key, _, _)| key)
+    }
+
+    /// Which of [`CLUSTER_GRIDS`] the cluster grid is: off, or its shape.
+    pub fn cluster_grid_choice(&self) -> &str {
+        if self.cluster_grid { &self.cluster_grid_shape } else { "off" }
+    }
+
+    /// Sets the cluster grid to one of [`CLUSTER_GRIDS`]: off, keeping the
+    /// shape it had, or on in a shape.
+    pub fn set_cluster_grid(&mut self, key: &str) {
+        if key == "off" {
+            self.cluster_grid = false;
+        } else if CLUSTER_GRID_SHAPES.iter().any(|&(shape, _, _)| shape == key) {
+            self.cluster_grid = true;
+            self.cluster_grid_shape = key.to_owned();
+        }
+    }
+
+    /// The topic cells' shape, by its key in [`CLUSTER_GRID_SHAPES`].
+    pub fn cluster_shape(&self) -> thinkboard_core::cells::Shape {
+        CLUSTER_GRID_SHAPES.iter().find(|&&(key, _, _)| key == self.cluster_grid_shape).map_or_else(Default::default, |&(_, _, shape)| shape)
+    }
+
+    /// The topic cells' grid, while they're on.
+    pub fn topic_grid(&self) -> Option<thinkboard_core::cells::Cells> {
+        self.cluster_grid.then(|| thinkboard_core::cells::Cells::shaped(self.cluster_cell_width, self.cluster_shape()))
+    }
+
     /// Whether a double-click on empty space adds a card.
     ///
     /// Never while a click dismisses: the dismissal fires as the *first* click
@@ -719,17 +789,6 @@ impl Config {
     /// holding every dismissal back by the double-click window to find out
     /// would make the Dashboard-style click feel late. So the two are
     /// exclusive, and the setting waits on the other one being off.
-    /// Which of [`TOPIC_CELL_SIZES`] the topic cells are, by its key; empty
-    /// for a width set by hand in the file.
-    pub fn topic_cell_size(&self) -> &'static str {
-        TOPIC_CELL_SIZES.iter().find(|&&(_, _, width)| width == self.cluster_cell_width).map_or("", |&(key, _, _)| key)
-    }
-
-    /// The topic cells' grid, while they're on.
-    pub fn topic_grid(&self) -> Option<thinkboard_core::cells::Cells> {
-        self.cluster_grid.then(|| thinkboard_core::cells::Cells::new(self.cluster_cell_width))
-    }
-
     pub fn double_click_adds_card(&self, overlay: bool) -> bool {
         self.double_click_adds_card && !self.click_dismisses(overlay)
     }
@@ -785,6 +844,9 @@ impl Config {
         self.link_opacity = self.link_opacity.clamp(0.1, 1.0);
         // Enough for a photo on screen at a size worth looking at.
         self.image_memory_mb = self.image_memory_mb.max(32);
+        if !CLUSTER_GRID_SHAPES.iter().any(|&(key, _, _)| key == self.cluster_grid_shape) {
+            self.cluster_grid_shape = "hexagons".to_owned();
+        }
         if self.auto_layout_direction != "LR" && self.auto_layout_direction != "TD" {
             self.auto_layout_direction = "LR".to_owned();
         }

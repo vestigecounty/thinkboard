@@ -102,9 +102,12 @@ pub(super) fn mix(a: Color, b: Color, t: f32) -> Color {
     }
 }
 
-/// How wide `words` are at `size` in the UI font, as iced will lay them out.
-pub(super) fn ui_width(words: &str, size: f32) -> f32 {
-    crate::text_raster::measure(words, 100_000.0, size, 1.0, None, &[]).0
+/// How wide `words` are at `size` in the UI font — the theme's body face, or
+/// the system's (`Theme::ui_font`) — as iced will lay them out, the theme's
+/// features and all. Measured in the system face whatever the theme, a
+/// wider face's words ran past what was measured for them.
+pub(super) fn ui_width(words: &str, size: f32, theme: &ColorTheme) -> f32 {
+    crate::text_raster::measure(words, 100_000.0, size, 1.0, theme.font_text, theme.font_features).0
 }
 
 /// `words` then `after`, on one line `width` wide at `size` in the UI font,
@@ -112,13 +115,13 @@ pub(super) fn ui_width(words: &str, size: f32) -> f32 {
 /// none, and a line cut at its edge, mid-letter, reads as a fault. `after`
 /// is kept whole, as what a cut would lose that matters, unless it's too
 /// long to fit beside anything: then the line is cut at its end.
-pub(super) fn fit_line(words: &str, after: &str, size: f32, width: f32) -> String {
+pub(super) fn fit_line(words: &str, after: &str, size: f32, width: f32, theme: &ColorTheme) -> String {
     let whole = format!("{words}{after}");
-    if words.is_empty() || ui_width(&whole, size) <= width {
+    if words.is_empty() || ui_width(&whole, size, theme) <= width {
         return whole;
     }
-    if !after.is_empty() && ui_width(&format!("…{after}"), size) > width {
-        return fit_line(&whole, "", size, width);
+    if !after.is_empty() && ui_width(&format!("…{after}"), size, theme) > width {
+        return fit_line(&whole, "", size, width, theme);
     }
     let ends: Vec<usize> = words.char_indices().map(|(at, _)| at).collect();
     let cut = |chars: usize| format!("{}…{after}", words[..ends[chars]].trim_end());
@@ -126,7 +129,7 @@ pub(super) fn fit_line(words: &str, after: &str, size: f32, width: f32) -> Strin
     let (mut fits, mut over) = (0, ends.len());
     while over - fits > 1 {
         let mid = (fits + over) / 2;
-        if ui_width(&cut(mid), size) <= width { fits = mid } else { over = mid }
+        if ui_width(&cut(mid), size, theme) <= width { fits = mid } else { over = mid }
     }
     cut(fits)
 }

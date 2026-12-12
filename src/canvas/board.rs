@@ -63,6 +63,7 @@ use search::*;
 pub use ai::{AiFlow, Ghost, SPENT_FADE, Spent};
 pub use cards::{content_height, note_body_offset, scroll_offset, scrolls, text_frame};
 pub(crate) use cards::{GROUP_LABEL_PAD, GROUP_LABEL_SIZE, group_header};
+pub use cells::{CELLS_FADE_IN, CELLS_FADE_OUT, cells_flash, rounded};
 pub use clusters::cluster_opacity;
 pub use input::{Interaction, SHOW_SWITCHER_AFTER, uses_command};
 pub use links::opposite_side;
@@ -86,6 +87,9 @@ pub struct SceneCache {
     lifted: [canvas::Cache; LIFTED_PLANES],
     /// How many lifted planes the last rebuild filled.
     lifted_in_use: std::cell::Cell<usize>,
+    /// The topic cells' shapes last drawn, kept till what they're of changes
+    /// (`Board::draw_cells`) — not cleared with the planes, as a pan does.
+    cells: std::cell::RefCell<Option<cells::CellShapes>>,
 }
 
 impl SceneCache {
@@ -94,6 +98,7 @@ impl SceneCache {
             base: canvas::Cache::new(),
             lifted: std::array::from_fn(|_| canvas::Cache::new()),
             lifted_in_use: std::cell::Cell::new(0),
+            cells: std::cell::RefCell::new(None),
         }
     }
 
@@ -171,9 +176,9 @@ pub struct Board<'a> {
     /// A right-click menu is open: Esc closes it before it does anything else.
     pub context_menu: bool,
     pub show_fps: bool,
-    /// Whether "Tidy clusters" is holding the topic cells' borders up
-    /// (`Board::draw_cells`).
-    pub cells_flash: bool,
+    /// How far "Tidy clusters", or a new cell size, has the topic cells shown
+    /// (`App::cells_shown`, `Board::draw_cells`).
+    pub cells_flash: f32,
     /// Spawn animation start times of freshly created nodes.
     pub spawning: &'a HashMap<usize, Instant>,
     /// Pre-rasterized text bitmaps, the primary way node text is drawn;
@@ -415,31 +420,19 @@ impl canvas::Program<Message> for Board<'_> {
             // even with the mouse holding still.
             Event::Window(iced::window::Event::RedrawRequested(_)) => {
                 let now = Instant::now();
-                // The topic cells' borders: up while a cluster is dragged,
-                // while a tidy holds them, and while the board zooms, till a
-                // moment after — the first zoom seen isn't a change.
-                let zoom = self.camera.zoom;
-                if state.zoom_seen != zoom {
-                    if state.zoom_seen > 0.0 {
-                        state.zoomed_at = Some(now);
-                    }
-                    state.zoom_seen = zoom;
-                }
-                let after_zoom = state.zoomed_at.map(|at| at + cells::CELLS_AFTER_ZOOM).filter(|&until| until > now);
-                let wanted = self.config.cluster_grid
-                    && (matches!(state.kind, Kind::DraggingCluster { .. }) || self.cells_flash || after_zoom.is_some());
+                // The topic cells: up while a cluster is dragged, fading in
+                // and out. A tidy's flash is the app's (`cells_flash`).
+                let wanted = self.config.cluster_grid && matches!(state.kind, Kind::DraggingCluster { .. });
                 let fade = self.cells_fade_secs();
                 state.cells.aim(if wanted { 1.0 } else { 0.0 }, now, fade);
                 let fading = state.cells.moving(now, fade);
                 // ⌘ held by itself, waiting on the switcher's time; an
-                // answer's cost, held until it's due to fade, and fading;
-                // the end of the borders' stay after a zoom.
+                // answer's cost, held until it's due to fade, and fading.
                 let wait = state
                     .command_held
                     .map(|since| since + SHOW_SWITCHER_AFTER)
                     .into_iter()
                     .chain(self.spent_redraw())
-                    .chain(after_zoom)
                     .min()
                     .map(canvas::Action::request_redraw_at);
                 // A task's box's ring growing or shrinking.
@@ -619,9 +612,9 @@ impl Stacked<Message> for Board<'_> {
         }
 
         let mut geometries = vec![(geometry, false)];
-        // The topic cells' borders, under everything on the board, as far as
-        // they've faded in. Uncached: they fade frame by frame.
-        let strength = state.cells.value(Instant::now(), self.cells_fade_secs());
+        // The topic cells, under everything on the board, as far as they've
+        // faded in. Uncached: they fade frame by frame.
+        let strength = state.cells.value(Instant::now(), self.cells_fade_secs()).max(self.cells_flash);
         if self.config.cluster_grid && strength > 0.0 {
             let mut cells = Frame::new(renderer, bounds.size());
             self.draw_cells(&mut cells, strength);
