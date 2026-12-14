@@ -32,11 +32,11 @@
   <screenshots>
     <screenshot type="default">
       <caption>A board about a trip, summoned over the desktop</caption>
-      <image>https://raw.githubusercontent.com/vestigecounty/thinkboard/v0.9.0/docs/screenshots/board.jpg</image>
+      <image>https://raw.githubusercontent.com/vestigecounty/thinkboard/v0.10.0/docs/screenshots/board.jpg</image>
     </screenshot>
     <screenshot>
       <caption>Ask AI on a card: the chain leading to it is the prompt</caption>
-      <image>https://raw.githubusercontent.com/vestigecounty/thinkboard/v0.9.0/docs/screenshots/ask-ai.jpg</image>
+      <image>https://raw.githubusercontent.com/vestigecounty/thinkboard/v0.10.0/docs/screenshots/ask-ai.jpg</image>
     </screenshot>
   </screenshots>
   <provides>
@@ -52,6 +52,21 @@
     <color type="primary" scheme_preference="dark">#1f2a44</color>
   </branding>
   <releases>
+    <release version="0.10.0" date="2026-12-14">
+      <description>
+        <p>What's new:</p>
+        <ul>
+          <li>Cluster grid: tidy and gather clusters to organize large boards</li>
+          <li>Add existing Obsidian notes from your vault, or embed them in cards with <code>![[note]]</code></li>
+          <li>Lists and checkboxes look as they do in Obsidian, in your Obsidian theme</li>
+        </ul>
+        <p>Plus bug fixes and improvements:</p>
+        <ul>
+          <li>Every theme installed in your vault is in the theme picker</li>
+          <li>Image cards use less memory</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.9.0" date="2026-11-21">
       <description>
         <ul>

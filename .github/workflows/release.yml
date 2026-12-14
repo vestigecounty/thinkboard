@@ -317,8 +317,13 @@ jobs:
           version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
           root = ET.parse("source/packaging/linux/com.vestigecounty.ThinkBoard.metainfo.xml").getroot()
           description = root.find(f"releases/release[@version='{version}']/description")
+          # A <code> is code on the page too, in backticks.
           def text(element):
-              return " ".join("".join(element.itertext()).split())
+              parts = [element.text or ""]
+              for child in element:
+                  inner = text(child)
+                  parts += [f"`{inner}`" if child.tag == "code" else inner, child.tail or ""]
+              return " ".join("".join(parts).split())
           blocks = []
           for block in [] if description is None else description:
               if block.tag == "p":
