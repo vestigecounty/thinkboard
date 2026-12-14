@@ -12,9 +12,9 @@ Similar to the old macOS Dashboard. Open your existing **Obsidian** vault's boar
 
 ## Infinite space. Zero clutter.
 
-Grow your board as far as you need. ThinkBoard uses smart clustering — zooming out collapses groups of cards into single, named clusters. Pinch in and the cards come back.
+Grow your board as far as you need. ThinkBoard uses smart clustering — zooming out collapses groups of cards into single, named clusters, and a sprawling board tidies into a grid of cells. Pinch in and the cards come back.
 
-<p align="center"><img src="docs/clusters.webp" alt="A board zoomed out to its two groups, each drawn as one card: &quot;Kyoto in April&quot; and &quot;Learning Japanese&quot;" width="840"></p>
+<p align="center"><img src="docs/clusters.webp" alt="A board zoomed out to its six groups, each drawn as one card and tidied into a hexagonal cell of its own: &quot;Kyoto in April&quot;, &quot;Learning Japanese&quot;, &quot;Budget&quot;, &quot;Tokyo&quot;, &quot;Food to try&quot; and &quot;Packing&quot;" width="840"></p>
 
 ## Built for AI: the board is the prompt.
 
