@@ -257,7 +257,7 @@ pub(crate) fn index() -> Vec<Field> {
     }
     fields.extend([
         LinkStyle, ArrowTip, CenterCardText, CardScrollbars, ColoredCardOpacity, MaxCardWidth,
-        SnapToGrid, TopicCells, TopicCellSize, AutoLayout, AutoLayoutDirection, ZoomSpeed, PanInertia,
+        SnapToGrid, AutoLayoutDirection, AutoLayout, TopicCells, TopicCellSize, ZoomSpeed, PanInertia,
         AiProvider, AiUrl, AiModel, AiApiKey, AiCardColor, AiThinking,
         RasterizeText, ClusterZoom, AnimationScale, ThemeCss, Canvas,
     ]);

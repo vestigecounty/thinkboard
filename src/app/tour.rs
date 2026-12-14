@@ -5098,6 +5098,54 @@ fn topic_cells() {
     }
 }
 
+/// The Layout & grid section's sketch, in each of its states: a card added
+/// to a few linked ones, and with auto-layout, laid out again — across, then
+/// down, on the snap grid's dots at two spacings — and held still once
+/// another section's row is selected.
+fn layout_sketch() {
+    let mut tour = Tour::new("layout_sketch", first_launch(canvas_file::scratch_document));
+    tour.send(Message::OpenSettingsAt(settings::Field::SnapToGrid));
+    tour.settle();
+    // From the sketch, beside the section's title, to its last row.
+    let title = tour.label_bounds("Layout & grid");
+    let top = title.y - 12.0;
+    let last = tour.label_bounds("Auto-layout when adding a linked card");
+    let bottom = last.y + last.height + 16.0;
+    let left = title.x - 16.0;
+    let region = Rectangle::new(Point::new(left, top), Size::new(600.0, bottom - top));
+    let set = |tour: &mut Tour, field: settings::Field, on: bool| {
+        tour.send(Message::Settings(settings::Msg::Toggle(field, on)));
+    };
+    let states: [(&str, bool, &str, Option<f32>); 5] = [
+        ("off", false, "LR", None),
+        ("across", true, "LR", None),
+        ("down", true, "TD", None),
+        ("snapped", false, "LR", Some(20.0)),
+        ("snapped-coarse", true, "TD", Some(60.0)),
+    ];
+    for (name, auto, dir, snap) in states {
+        set(&mut tour, settings::Field::AutoLayout, auto);
+        tour.send(Message::Settings(settings::Msg::Pick(settings::Field::AutoLayoutDirection, dir.to_owned())));
+        set(&mut tour, settings::Field::SnapToGrid, snap.is_some());
+        if let Some(size) = snap {
+            tour.send(Message::Settings(settings::Msg::Edit(settings::Field::SnapGridSize, size.to_string())));
+            tour.send(Message::Settings(settings::Msg::Commit));
+        }
+        // Another row, to stop it; then its own, to play it from the start.
+        tour.click_label("Zoom speed");
+        tour.click_label("Snap to grid");
+        let mut strip = tour.strip(name, region);
+        for (label, ms) in [("start", 150), ("added", 900), ("moving", 600), ("laid-out", 1200)] {
+            tour.wait(Duration::from_millis(ms));
+            tour.redraw();
+            tour.frame(&mut strip, label);
+        }
+        tour.save(strip, 1);
+    }
+    tour.click_label("Zoom speed");
+    tour.shot("held");
+}
+
 const SCENES: &[(&str, fn())] = &[
     ("first_run", first_run),
     ("build_a_board", build_a_board),
@@ -5127,6 +5175,7 @@ const SCENES: &[(&str, fn())] = &[
     ("photos", photos),
     ("arranging", arranging),
     ("topic_cells", topic_cells),
+    ("layout_sketch", layout_sketch),
     ("laying_out_a_trip", laying_out_a_trip),
     ("laying_out_a_group", laying_out_a_group),
     ("ai_setup", ai_setup),

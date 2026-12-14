@@ -218,6 +218,11 @@ fn hairline<'a>(look: Look) -> Element<'a, Message> {
     container(Space::new().height(1)).width(Fill).style(move |_theme| fill(look.line)).into()
 }
 
+/// The hairline over a row, in from the form's edges as the rows are.
+fn rule<'a>(look: Look) -> Element<'a, Message> {
+    container(hairline(look)).padding(pad(0.0, 16.0, 0.0, 16.0)).into()
+}
+
 /// The tab bar. The current tab is in the text colour and underlined in the
 /// accent; the rest are muted.
 fn tabs(app: &App, look: Look) -> Element<'_, Message> {
@@ -263,6 +268,22 @@ fn section<'a>(look: Look, title: &'static str, aside: &'static str, rows: Vec<E
     ]
     .align_y(Alignment::Center)
     .padding(pad(16.0, 16.0, 6.0, 16.0));
+    Column::with_children(std::iter::once(head.into()).chain(rows)).into()
+}
+
+/// A section with a sketch of what its rows do on the right of its title,
+/// the title at the top, where every section's is. Under a row, a sketch was
+/// in the row's tint whenever it played, which is whenever that row was
+/// selected — and was that row's alone, though it showed the others'.
+fn sketched<'a>(
+    look: Look,
+    title: &'static str,
+    sketch: impl Into<Element<'a, Message>>,
+    rows: Vec<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let head = row![say(title, Type::Head, look.strong, look.text), Space::new().width(Fill), sketch.into()]
+        .align_y(Alignment::Start)
+        .padding(pad(16.0, 16.0, 6.0, 16.0));
     Column::with_children(std::iter::once(head.into()).chain(rows)).into()
 }
 
@@ -477,33 +498,37 @@ fn canvas_tab(app: &App, look: Look) -> Vec<Element<'_, Message>> {
     ]
     .spacing(10)
     .align_y(Alignment::Center);
+    let fresh = Config::default();
     let layout = vec![
         setting(Field::SnapToGrid)
             .control(grid)
             .desc("Also on the canvas right-click menu.")
             .build(app, look),
+        setting(Field::AutoLayoutDirection)
+            .control(segments(
+                look,
+                Field::AutoLayoutDirection,
+                [("LR", "Left to right"), ("TD", "Top down")],
+                &c.auto_layout_direction,
+                true,
+            ))
+            .desc("Which way auto-layout runs.")
+            .build(app, look),
+        setting(Field::AutoLayout)
+            .control(switch(look, Field::AutoLayout, c.auto_layout, true))
+            .desc("Lays the linked cards out again each time one is added.")
+            .build(app, look),
+        // Closed off from the sketch under it, the next section's.
+        rule(look),
+    ];
+
+    // Apart from the layout above: it moves clusters, not cards.
+    let cluster_grid = vec![
         // Off, or on in one of its shapes: one row, as the switch and the
         // shape were two that only made sense together.
         setting(Field::TopicCells)
             .control(segments(look, Field::TopicCells, crate::config::CLUSTER_GRIDS, c.cluster_grid_choice(), true))
             .desc("Keeps a large board tidy by guiding clusters of cards into a grid. \"Tidy clusters\" in the command palette puts them all in place.")
-            .wide(
-                // Small, to the right, and playing only while one of its
-                // rows is selected: elsewhere it holds still, tidied.
-                container(
-                    canvas::Canvas::new(CellsSketch {
-                        // Off, in the shape it comes back in.
-                        grid: thinkboard_core::cells::Cells::shaped(c.cluster_cell_width, c.cluster_shape()),
-                        look,
-                        playing: c.animation_scale > 0.0
-                            && matches!(app.settings_focus, Some(Field::TopicCells | Field::TopicCellSize)),
-                    })
-                    .width(SKETCH_WIDTH)
-                    .height(SKETCH_HEIGHT),
-                )
-                .width(Fill)
-                .align_x(Alignment::End),
-            )
             .build(app, look),
         {
             // Three sizes; a width set by hand in the file is none of them,
@@ -531,23 +556,8 @@ fn canvas_tab(app: &App, look: Look) -> Vec<Element<'_, Message>> {
             }
         }
         .build(app, look),
-        setting(Field::AutoLayout)
-            .control(switch(look, Field::AutoLayout, c.auto_layout, true))
-            .desc("Lays the linked cards out again each time one is added.")
-            .build(app, look),
-        setting(Field::AutoLayoutDirection)
-            .control(segments(
-                look,
-                Field::AutoLayoutDirection,
-                [("LR", "Left to right"), ("TD", "Top down")],
-                &c.auto_layout_direction,
-                true,
-            ))
-            .desc("Which way auto-layout runs.")
-            .build(app, look),
     ];
 
-    let fresh = Config::default();
     let navigation = vec![
         setting(Field::ZoomSpeed)
             .control(dial(look, Field::ZoomSpeed, c.zoom_speed, 0.2..=1.8, fresh.zoom_speed, format!("{:.1}×", c.zoom_speed)))
@@ -559,7 +569,34 @@ fn canvas_tab(app: &App, look: Look) -> Vec<Element<'_, Message>> {
             .build(app, look),
     ];
 
-    vec![section(look, "Layout & grid", "", layout), section(look, "Navigation", "", navigation)]
+    // Small, beside each section's title, and playing only while one of
+    // its rows is selected: elsewhere they hold still, done.
+    let playing = |fields: &[Field]| c.animation_scale > 0.0 && app.settings_focus.is_some_and(|f| fields.contains(&f));
+    let layout_sketch = canvas::Canvas::new(LayoutSketch {
+        dir: app.config_layout_dir(),
+        snap: c
+            .snap_to_grid
+            .then(|| (LAYOUT_DOTS * c.snap_grid_size / fresh.snap_grid_size).clamp(LAYOUT_DOTS_RANGE.0, LAYOUT_DOTS_RANGE.1)),
+        auto_layout: c.auto_layout,
+        look,
+        playing: playing(&[Field::SnapToGrid, Field::SnapGridSize, Field::AutoLayoutDirection, Field::AutoLayout]),
+    })
+    .width(SKETCH_WIDTH)
+    .height(SKETCH_HEIGHT);
+    let cells_sketch = canvas::Canvas::new(CellsSketch {
+        // Off, in the shape it comes back in.
+        grid: thinkboard_core::cells::Cells::shaped(c.cluster_cell_width, c.cluster_shape()),
+        look,
+        playing: playing(&[Field::TopicCells, Field::TopicCellSize]),
+    })
+    .width(SKETCH_WIDTH)
+    .height(SKETCH_HEIGHT);
+
+    vec![
+        sketched(look, "Layout & grid", layout_sketch, layout),
+        sketched(look, "Cluster grid", cells_sketch, cluster_grid),
+        section(look, "Navigation", "", navigation),
+    ]
 }
 
 fn ai(app: &App, look: Look) -> Vec<Element<'_, Message>> {
@@ -935,7 +972,7 @@ impl<'a> Setting<'a> {
                 }
             });
         column![
-            container(hairline(look)).padding(pad(0.0, 16.0, 0.0, 16.0)),
+            rule(look),
             mouse_area(framed).on_press(Message::Settings(Msg::Focus(field))),
         ]
         .into()
@@ -1874,6 +1911,8 @@ const SKETCH_CELL: f32 = 48.0 * SKETCH_SCALE;
 /// How long the sketch takes to go round once, in seconds: left as they
 /// were, tidied, held, and gone and back again to start over.
 const SKETCH_LOOP: f32 = 7.0;
+/// Where in its loop a sketch holds still, everything in it done.
+const SKETCH_HELD: f32 = 3.0;
 /// When in the loop things move, in seconds; between, they hold still.
 const SKETCH_MOVING: [(f32, f32); 3] = [(1.0, 2.4), (5.0, 5.8), (6.4, 7.0)];
 
@@ -1898,6 +1937,48 @@ const SKETCH_CLUSTERS: [SketchCluster; 4] = [
 /// A cluster in the sketch: its cards' boxes, and its links by card.
 type SketchCluster = (&'static [(f32, f32, f32, f32)], &'static [(usize, usize)]);
 
+/// Frames for a sketch going round its loop (`SKETCH_LOOP`): one after
+/// another while something in it moves (`moving`, in seconds into the loop),
+/// and one when the next thing does. Held still, one to draw it so; the next
+/// time it plays, it's from the start.
+fn sketch_frames(
+    since: &mut Option<std::time::Instant>,
+    event: &canvas::Event,
+    playing: bool,
+    moving: &[(f32, f32)],
+) -> Option<canvas::Action<Message>> {
+    if !matches!(event, canvas::Event::Window(iced::window::Event::RedrawRequested(_))) {
+        return None;
+    }
+    let now = std::time::Instant::now();
+    if !playing {
+        return since.take().map(|_| canvas::Action::request_redraw());
+    }
+    let t = now.duration_since(*since.get_or_insert(now)).as_secs_f32() % SKETCH_LOOP;
+    if moving.iter().any(|&(from, to)| (from..to).contains(&t)) {
+        return Some(canvas::Action::request_redraw());
+    }
+    let next = moving.iter().map(|&(from, _)| from).find(|&from| from > t).unwrap_or(SKETCH_LOOP + moving[0].0);
+    Some(canvas::Action::request_redraw_at(now + std::time::Duration::from_secs_f32(next - t)))
+}
+
+/// How far into its loop a sketch is: held still, at `SKETCH_HELD`, with
+/// everything done; playing, from where it's got to — and from the start on
+/// the frame that starts it, before its clock is set.
+fn sketch_time(playing: bool, since: &Option<std::time::Instant>) -> f32 {
+    match (playing, since) {
+        (true, Some(since)) => since.elapsed().as_secs_f32() % SKETCH_LOOP,
+        (true, None) => 0.0,
+        (false, _) => SKETCH_HELD,
+    }
+}
+
+/// Eased from 0 at `from` seconds to 1 at `to`.
+fn eased(t: f32, from: f32, to: f32) -> f32 {
+    let x = ((t - from) / (to - from)).clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
 /// Topic cells in miniature: a honeycomb fading out toward its edges, and a
 /// few clusters of cards gliding from where they were left into cells,
 /// their cells outlined as they land — tidied by the board's own rule
@@ -1917,10 +1998,7 @@ impl CellsSketch {
     /// their cells, how strongly those are outlined, and how far the cards
     /// are shown — all 0 to 1.
     fn at(t: f32) -> (f32, f32, f32) {
-        let ease = |from: f32, to: f32| {
-            let x = ((t - from) / (to - from)).clamp(0.0, 1.0);
-            x * x * (3.0 - 2.0 * x)
-        };
+        let ease = |from: f32, to: f32| eased(t, from, to);
         match t {
             t if t < 5.0 => (ease(1.0, 2.4), ease(1.8, 2.4), 1.0),
             t if t < 5.8 => (1.0, 1.0 - ease(5.0, 5.8), 1.0 - ease(5.0, 5.8)),
@@ -1934,7 +2012,6 @@ impl canvas::Program<Message> for CellsSketch {
     /// When it started playing, while it plays.
     type State = Option<std::time::Instant>;
 
-    /// Frames while something moves, and one when the next thing does.
     fn update(
         &self,
         since: &mut Option<std::time::Instant>,
@@ -1942,20 +2019,7 @@ impl canvas::Program<Message> for CellsSketch {
         _bounds: Rectangle,
         _cursor: iced::mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
-        if !matches!(event, canvas::Event::Window(iced::window::Event::RedrawRequested(_))) {
-            return None;
-        }
-        let now = std::time::Instant::now();
-        if !self.playing {
-            // Held still; the next time it plays, it's from the start.
-            return since.take().map(|_| canvas::Action::request_redraw());
-        }
-        let t = now.duration_since(*since.get_or_insert(now)).as_secs_f32() % SKETCH_LOOP;
-        if SKETCH_MOVING.iter().any(|&(from, to)| (from..to).contains(&t)) {
-            return Some(canvas::Action::request_redraw());
-        }
-        let next = SKETCH_MOVING.iter().map(|&(from, _)| from).find(|&from| from > t).unwrap_or(SKETCH_LOOP + SKETCH_MOVING[0].0);
-        Some(canvas::Action::request_redraw_at(now + std::time::Duration::from_secs_f32(next - t)))
+        sketch_frames(since, event, self.playing, &SKETCH_MOVING)
     }
 
     fn draw(
@@ -1988,14 +2052,7 @@ impl canvas::Program<Message> for CellsSketch {
             1.0 - x * x * (3.0 - 2.0 * x)
         };
 
-        // Tidied, held still; playing, from where it's got to — and from
-        // the start on the frame that starts it, before its clock is set.
-        let t = match (self.playing, since) {
-            (true, Some(since)) => since.elapsed().as_secs_f32() % SKETCH_LOOP,
-            (true, None) => 0.0,
-            (false, _) => 3.0,
-        };
-        let (moved, outlined, shown) = Self::at(t);
+        let (moved, outlined, shown) = Self::at(sketch_time(self.playing, since));
         // Each cluster by its cards, as the board's are.
         let clusters: Vec<Vec<Bounds>> = SKETCH_CLUSTERS
             .iter()
@@ -2051,6 +2108,203 @@ impl canvas::Program<Message> for CellsSketch {
                     let fill = Color { a: 0.8 * shown, ..ink };
                     frame.fill(&Pen::rounded_rectangle(rect.position(), rect.size(), 2.0.into()), fill);
                 }
+            }
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+/// The layout sketch's cards, in px: a card and the two it leads to, one of
+/// those leading on to a fourth; and a fifth, added from the first.
+const LAYOUT_CARD: (f32, f32) = (26.0, 9.0);
+const LAYOUT_LINKS: [(usize, usize); 4] = [(0, 1), (0, 2), (1, 3), (0, 4)];
+/// Between its ranks, and between the cards in one: roomier than the
+/// board's own gaps would be at its scale, so its links show.
+const LAYOUT_GAPS: (f32, f32) = (12.0, 5.0);
+/// How far apart the snap grid's dots are in the sketch at the default
+/// spacing — the least the board draws them at — and another spacing in
+/// proportion, within what the sketch can show: a cell under a card's height
+/// at the least, two across its height at the most.
+const LAYOUT_DOTS: f32 = 6.0;
+const LAYOUT_DOTS_RANGE: (f32, f32) = (4.0, 24.0);
+/// When in the loop things move, in seconds: the card added, the cards laid
+/// out again, and the loop's fade out and back in, as the cells sketch's.
+const LAYOUT_MOVING: [(f32, f32); 4] = [(0.5, 1.0), (1.3, 2.5), (5.0, 5.8), (6.4, 7.0)];
+
+/// Layout in miniature, beside the cluster grid's sketch: a few linked
+/// cards, laid out by the board's own rule (`layout::layered_layout`) in the
+/// direction chosen, and a card added from the first, where a hand would put
+/// it — on the snap grid's dots, when it's on. With auto-layout on, the cards
+/// glide to where laying them out again puts them; off, they stay. Played
+/// from the start while one of the section's rows is selected, and held
+/// still otherwise, the card added.
+struct LayoutSketch {
+    dir: thinkboard_core::layout::Direction,
+    /// The snap grid's dots apart in the sketch, while it's on.
+    snap: Option<f32>,
+    auto_layout: bool,
+    look: Look,
+    playing: bool,
+}
+
+impl LayoutSketch {
+    /// Where in its loop the sketch is: how far the card added is shown, how
+    /// far the cards have moved to their new places, and how far all of them
+    /// are shown — all 0 to 1.
+    fn at(t: f32) -> (f32, f32, f32) {
+        let ease = |from: f32, to: f32| eased(t, from, to);
+        match t {
+            t if t < 5.0 => (ease(0.5, 1.0), ease(1.3, 2.5), 1.0),
+            t if t < 5.8 => (1.0, 1.0, 1.0 - ease(5.0, 5.8)),
+            t if t < 6.4 => (0.0, 0.0, 0.0),
+            _ => (0.0, 0.0, ease(6.4, 7.0)),
+        }
+    }
+
+    /// Top-left corners for `at`, the cards as they stand, laid out as the
+    /// board lays out a linked graph.
+    fn laid_out(&self, at: &[(f32, f32)]) -> Vec<(f32, f32)> {
+        use crate::model::{CanvasEdge, CanvasNode};
+        let (width, height) = LAYOUT_CARD;
+        let nodes: Vec<CanvasNode> = at
+            .iter()
+            .enumerate()
+            .map(|(i, &(x, y))| CanvasNode {
+                id: i.to_string(),
+                kind: "text".to_owned(),
+                text: None,
+                file: None,
+                x,
+                y,
+                width,
+                height,
+                color: None,
+                extra: Default::default(),
+            })
+            .collect();
+        let edges: Vec<CanvasEdge> = LAYOUT_LINKS
+            .iter()
+            .map(|&(from, to)| CanvasEdge {
+                id: format!("{from}-{to}"),
+                from_node: from.to_string(),
+                from_side: String::new(),
+                to_node: to.to_string(),
+                to_side: String::new(),
+                extra: Default::default(),
+            })
+            .collect();
+        let all: Vec<usize> = (0..nodes.len()).collect();
+        let mut placed = at.to_vec();
+        for (i, x, y) in thinkboard_core::layout::layered_layout(&nodes, &edges, &all, self.dir, LAYOUT_GAPS.0, LAYOUT_GAPS.1) {
+            placed[i] = (x, y);
+        }
+        placed
+    }
+}
+
+impl canvas::Program<Message> for LayoutSketch {
+    /// When it started playing, while it plays.
+    type State = Option<std::time::Instant>;
+
+    fn update(
+        &self,
+        since: &mut Option<std::time::Instant>,
+        event: &canvas::Event,
+        _bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        sketch_frames(since, event, self.playing, &LAYOUT_MOVING)
+    }
+
+    fn draw(
+        &self,
+        since: &Option<std::time::Instant>,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<Geometry> {
+        use thinkboard_core::layout::Direction;
+        let look = self.look;
+        let mut frame = Frame::new(renderer, bounds.size());
+        let (width, height) = LAYOUT_CARD;
+        let (added, moved, shown) = Self::at(sketch_time(self.playing, since));
+        let moved = if self.auto_layout { moved } else { 0.0 };
+
+        // The four, laid out; then the one added from the first, past the
+        // last of its siblings and a little askew, as a hand drops one — on
+        // the dots, snapping; then all five laid out again.
+        let before = self.laid_out(&[(0.0, 0.0); 4]);
+        let sibling = before[2];
+        let dropped = match self.dir {
+            Direction::Right => (sibling.0 + 4.0, sibling.1 + height + LAYOUT_GAPS.1 + 3.0),
+            Direction::Down => (sibling.0 + width + LAYOUT_GAPS.1 + 3.0, sibling.1 + 3.0),
+        };
+        // Snapped on past the sibling, not back over it, as the board finds
+        // a free spot for a new card.
+        let dropped = match (self.snap, self.dir) {
+            (Some(dots), Direction::Right) => ((dropped.0 / dots).round() * dots, (dropped.1 / dots).ceil() * dots),
+            (Some(dots), Direction::Down) => ((dropped.0 / dots).ceil() * dots, (dropped.1 / dots).round() * dots),
+            (None, _) => dropped,
+        };
+        let after = self.laid_out(&[before.as_slice(), &[dropped]].concat());
+
+        // Whatever the cards do, in the sketch's middle, on whole pixels.
+        let corners = before.iter().chain([&dropped]).chain(&after);
+        let (left, top, right, bottom) = corners.fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |(l, t, r, b), &(x, y)| {
+            (l.min(x), t.min(y), r.max(x + width), b.max(y + height))
+        });
+        let shift = Point::new(
+            (bounds.width / 2.0 - (left + right) / 2.0).round(),
+            (bounds.height / 2.0 - (top + bottom) / 2.0).round(),
+        );
+        let card = |i: usize| {
+            let from = before.get(i).copied().unwrap_or(dropped);
+            let (x, y) = (from.0 + (after[i].0 - from.0) * moved, from.1 + (after[i].1 - from.1) * moved);
+            Rectangle::new(Point::new(x + shift.x, y + shift.y), Size::new(width, height))
+        };
+        let cards: Vec<Rectangle> = (0..after.len()).map(card).collect();
+        // Faded out toward the edges, as the cells sketch's honeycomb is.
+        let middle = Point::new(bounds.width / 2.0, bounds.height / 2.0);
+        let fade = |p: Point| {
+            let d = ((p.x - middle.x) / middle.x).hypot((p.y - middle.y) / middle.y);
+            1.0 - eased(d, 0.5, 1.0)
+        };
+
+        // The snap grid's dots, as the board draws them round a card being
+        // dragged: in the text's colour, never over a card.
+        if let Some(dots) = self.snap {
+            let (x0, y0) = ((-shift.x / dots).ceil() as i32, (-shift.y / dots).ceil() as i32);
+            let (x1, y1) = (((bounds.width - shift.x) / dots).floor() as i32, ((bounds.height - shift.y) / dots).floor() as i32);
+            for gx in x0..=x1 {
+                for gy in y0..=y1 {
+                    let p = Point::new(gx as f32 * dots + shift.x, gy as f32 * dots + shift.y);
+                    let over = |r: &Rectangle| p.x > r.x && p.x < r.x + r.width && p.y > r.y && p.y < r.y + r.height;
+                    if cards.iter().any(over) {
+                        continue;
+                    }
+                    frame.fill(&Pen::circle(p, 0.8), Color { a: 0.3 * fade(p), ..look.text });
+                }
+            }
+        }
+
+        if shown > 0.0 {
+            // Each link out of the side it runs toward, as the board's are.
+            for &(from, to) in &LAYOUT_LINKS {
+                let strength = if to == 4 { added } else { 1.0 };
+                let (a, b) = (cards[from], cards[to]);
+                let (start, end) = match self.dir {
+                    Direction::Right => (Point::new(a.x + a.width, a.center_y()), Point::new(b.x, b.center_y())),
+                    Direction::Down => (Point::new(a.center_x(), a.y + a.height), Point::new(b.center_x(), b.y)),
+                };
+                let ink = Color { a: 0.7 * shown * strength, ..look.muted };
+                frame.stroke(&Pen::line(start, end), Stroke::default().with_color(ink).with_width(1.0));
+            }
+            for (i, rect) in cards.iter().enumerate() {
+                let strength = if i == 4 { added } else { 1.0 };
+                let ink = if i == 0 { look.accent } else { look.muted };
+                let fill = Color { a: 0.8 * shown * strength, ..ink };
+                frame.fill(&Pen::rounded_rectangle(rect.position(), rect.size(), 2.0.into()), fill);
             }
         }
         vec![frame.into_geometry()]
